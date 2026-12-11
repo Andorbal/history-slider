@@ -7,6 +7,15 @@
   const sent = [];
   let state;
   let current = fx.init;
+  // What the extension would keep in workspaceState: files marked as viewed, by branch.
+  const viewedByBranch = {};
+  if (scenario.viewed) viewedByBranch[fx.init.branch.ref] = scenario.viewed;
+  /** The init payload as the extension sends it, with the branch's viewed files, its remote and, after it, its pull request. */
+  function sendInit(payload, delay) {
+    const full = { ...payload, viewed: viewedByBranch[payload.branch.ref], remote: scenario.remote };
+    reply({ type: 'init', payload: full }, delay);
+    if (scenario.pr && !payload.error) reply({ type: 'pullRequest', pr: scenario.pr }, delay + 20);
+  }
   const reply = (msg, delay = 0) => setTimeout(() => window.postMessage(msg, '*'), delay);
 
   /** Files after the events up to and including stop `k` of `fx.order`, each with a stable identity. */
@@ -115,6 +124,7 @@
     fixture: fx,
     send: (msg) => reply(msg),
     state: () => state,
+    viewed: (ref) => viewedByBranch[ref || fx.init.branch.ref],
   };
 
   window.acquireVsCodeApi = () => ({
@@ -124,22 +134,25 @@
         case 'ready':
         case 'refresh':
           reply({ type: 'loading', message: 'Loading branch history…' });
-          reply({ type: 'init', payload: scenario.error ? { ...current, error: scenario.error } : current }, 30);
+          sendInit(scenario.error ? { ...current, error: scenario.error } : current, 30);
           break;
         case 'setLevel':
           current = levelPayload(m.level, m.selection);
           reply({ type: 'loading', message: 'Loading branch history…' });
-          reply({ type: 'init', payload: current }, 40);
+          sendInit(current, 40);
           break;
         case 'pickBranch':
           current = fx.other;
-          reply({ type: 'init', payload: current }, 40);
+          sendInit(current, 40);
           break;
         case 'getDiff':
           reply({ type: 'diff', result: { requestId: m.requestId, oldId: m.oldId, newId: m.newId, files: diff(m.oldId, m.newId) } }, scenario.diffDelay ?? 10);
           break;
         case 'getContent':
           reply({ type: 'content', result: { requestId: m.requestId, stopId: m.stopId, path: m.path, ...content(m.stopId, m.path) } }, 5);
+          break;
+        case 'saveViewed':
+          viewedByBranch[m.branch] = m.viewed;
           break;
         case 'track':
           reply({ type: 'track', path: m.path, touches: track(m.path) }, 5);

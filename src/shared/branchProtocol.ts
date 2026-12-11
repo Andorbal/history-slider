@@ -75,7 +75,15 @@ export interface FileChange {
   untracked?: boolean;
   /** A submodule (gitlink) rather than a file. */
   submodule?: boolean;
+  /**
+   * The blob on the new side, which identifies the version of the file a
+   * reviewer saw. For the working copy it is what `git add` would store.
+   */
+  newOid?: string;
 }
+
+/** Files marked as viewed, by path: what was viewed (see `viewedFingerprint`). */
+export type ViewedFiles = Record<string, string>;
 
 export interface RepoDiff {
   requestId: number;
@@ -125,7 +133,34 @@ export interface BranchInitPayload {
   reset?: boolean;
   /** File to show in the side pane after loading (restoring a panel). */
   selectedPath?: string;
+  /** Files marked as viewed on this branch. */
+  viewed?: ViewedFiles;
+  /** Where the branch's pull request or merge request lives, when its remote is on GitHub or GitLab. */
+  remote?: RemoteInfo;
   error?: string;
+}
+
+/** The hosting service of the branch's remote, for links to files and commits. */
+export interface RemoteInfo {
+  provider: 'github' | 'gitlab';
+  /** e.g. GitHub or GitLab, for menu titles and tooltips. */
+  label: string;
+  /** The repository's web page, e.g. https://github.com/owner/repo. */
+  webUrl: string;
+}
+
+/** The pull request (GitHub) or merge request (GitLab) for the branch. */
+export interface PullRequestInfo {
+  provider: 'github' | 'gitlab';
+  number: number;
+  title: string;
+  url: string;
+  state: 'open' | 'draft' | 'merged' | 'closed';
+  author?: string;
+  /** The branch it merges into, e.g. main. */
+  baseBranch: string;
+  /** The commit it was last pushed with. */
+  headSha?: string;
 }
 
 export type ListMode = 'tree' | 'list';
@@ -139,6 +174,8 @@ export interface FilterState {
   regex: boolean;
   mode: ListMode;
   sort: SortMode;
+  /** Leave files marked as viewed out of the list. */
+  hideViewed: boolean;
 }
 
 export const DEFAULT_FILTERS: FilterState = {
@@ -148,7 +185,48 @@ export const DEFAULT_FILTERS: FilterState = {
   regex: false,
   mode: 'tree',
   sort: 'path',
+  hideViewed: false,
 };
+
+/**
+ * What the file list's context menu (contributed to `webview/context` in
+ * package.json) asks the panel to do with a file or folder.
+ */
+export type MenuAction =
+  | 'openDiff'
+  | 'openHistory'
+  | 'openFile'
+  | 'markViewed'
+  | 'markNotViewed'
+  | 'markAllNotViewed'
+  | 'openInPullRequest'
+  | 'openOnRemote'
+  | 'copyPermalink';
+
+/**
+ * Set on each row as `data-vscode-context`. VS Code passes it to the menu's
+ * commands, and makes each key a context key for the menu's `when` clauses.
+ */
+export interface RowContext {
+  webviewSection: 'file' | 'folder';
+  /** The repository root's URI, to find the panel. */
+  repo: string;
+  /** Repo-relative path: the file's path on the new side, or the folder. */
+  path: string;
+  oldPath?: string;
+  /** The file is gone on the new side. */
+  hsDeleted?: boolean;
+  hsRenamed?: boolean;
+  /** File: marked as viewed. Folder: every file in it is. */
+  hsViewed?: boolean;
+  /** Folder: some file in it is marked as viewed. */
+  hsSomeViewed?: boolean;
+  /** github or gitlab, when the branch's remote is on one of them. */
+  hsRemote?: string;
+  /** The branch has a pull request (or merge request). */
+  hsPr?: boolean;
+  preventDefaultContextMenuItems: true;
+}
 
 export type BranchHostMessage =
   | { type: 'init'; payload: BranchInitPayload }
@@ -160,7 +238,10 @@ export type BranchHostMessage =
   | { type: 'options'; options: DiffOptions }
   /** The index or working tree changed: anything cached for the staged and working stops is stale. */
   | { type: 'workingChanged' }
-  | { type: 'loading'; message: string };
+  | { type: 'loading'; message: string }
+  | { type: 'pullRequest'; pr?: PullRequestInfo }
+  /** A context menu command, chosen on a row with this path. */
+  | { type: 'menu'; action: MenuAction; path: string; section: 'file' | 'folder' };
 
 export type BranchWebviewMessage =
   | { type: 'ready' }
@@ -177,6 +258,11 @@ export type BranchWebviewMessage =
   | { type: 'copy'; text: string; label?: string }
   | { type: 'setOption'; key: keyof DiffOptions; value: boolean }
   | { type: 'saveFilters'; filters: FilterState }
+  | { type: 'saveViewed'; branch: string; viewed: ViewedFiles }
+  /** Open a link: a pull request, or a file or commit on the remote. */
+  | { type: 'openUrl'; url: string }
+  /** Open the file (at `stopId`, or the newest commit before it) on GitHub or GitLab, or copy that link. */
+  | { type: 'remoteLink'; stopId: string; path: string; copy: boolean }
   | { type: 'reloadWindow' };
 
 /** What the branch webview persists, used to restore the panel after a reload. */

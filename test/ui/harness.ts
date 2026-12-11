@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
 import * as path from 'path';
+import type { PullRequestInfo, RemoteInfo, ViewedFiles } from '../../src/shared/branchProtocol';
 import type { DiffOptions } from '../../src/shared/protocol';
 import { webviewHtml } from '../../src/webviewHtml';
 import { buildBranchFixture } from './branchFixture';
@@ -13,6 +14,12 @@ export interface Scenario {
   view?: 'branch';
   /** Branch view: milliseconds the host takes to answer a diff. */
   diffDelay?: number;
+  /** Branch view: files already marked as viewed on the branch. */
+  viewed?: ViewedFiles;
+  /** Branch view: where the branch's remote is hosted. */
+  remote?: RemoteInfo;
+  /** Branch view: the branch's pull request, sent after init. */
+  pr?: PullRequestInfo;
   theme?: keyof typeof THEMES;
   fixture?: FixtureOptions;
   /** Makes the host answer init with this error. */

@@ -23,7 +23,10 @@
     "history",
     "diff",
     "timeline",
-    "compare"
+    "compare",
+    "code review",
+    "pull request",
+    "merge request"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
@@ -43,6 +46,114 @@
         "title": "Show Branch History Slider",
         "category": "History Slider",
         "icon": "$(git-branch)"
+      },
+      {
+        "command": "historySlider.fileList.openDiff",
+        "title": "Open Changes",
+        "category": "History Slider",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "historySlider.fileList.openHistory",
+        "title": "Open in History Slider",
+        "category": "History Slider",
+        "icon": "$(history)"
+      },
+      {
+        "command": "historySlider.fileList.openFile",
+        "title": "Open File",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.markViewed",
+        "title": "Mark as Viewed",
+        "category": "History Slider",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "historySlider.fileList.markNotViewed",
+        "title": "Mark as Not Viewed",
+        "category": "History Slider",
+        "icon": "$(circle-large-outline)"
+      },
+      {
+        "command": "historySlider.fileList.markAllNotViewed",
+        "title": "Mark Every File as Not Viewed",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.openInPullRequest",
+        "title": "Open in Pull Request",
+        "category": "History Slider",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "historySlider.fileList.openInMergeRequest",
+        "title": "Open in Merge Request",
+        "category": "History Slider",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "historySlider.fileList.openOnGitHub",
+        "title": "Open on GitHub",
+        "category": "History Slider",
+        "icon": "$(github)"
+      },
+      {
+        "command": "historySlider.fileList.openOnGitLab",
+        "title": "Open on GitLab",
+        "category": "History Slider",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "historySlider.fileList.copyPermalink",
+        "title": "Copy Permalink",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.copyPath",
+        "title": "Copy Path",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.copyRelativePath",
+        "title": "Copy Relative Path",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.copyOldRelativePath",
+        "title": "Copy Relative Path Before Rename",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.revealInExplorer",
+        "title": "Reveal in Explorer View",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.revealInFinder",
+        "title": "Reveal in Finder",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.revealInFileExplorer",
+        "title": "Reveal in File Explorer",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.fileList.openContainingFolder",
+        "title": "Open Containing Folder",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.setGitLabToken",
+        "title": "Set GitLab Access Token",
+        "category": "History Slider"
+      },
+      {
+        "command": "historySlider.signInToGitHub",
+        "title": "Sign In to GitHub for Pull Requests",
+        "category": "History Slider"
       }
     ],
     "menus": {
@@ -54,6 +165,78 @@
         {
           "command": "historySlider.showBranchHistory",
           "when": "workspaceFolderCount > 0 || activeEditor"
+        },
+        {
+          "command": "historySlider.fileList.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openHistory",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openFile",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.markViewed",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.markNotViewed",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.markAllNotViewed",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openInPullRequest",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openInMergeRequest",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openOnGitHub",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openOnGitLab",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.copyPermalink",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.copyPath",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.copyRelativePath",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.copyOldRelativePath",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.revealInExplorer",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.revealInFinder",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.revealInFileExplorer",
+          "when": "false"
+        },
+        {
+          "command": "historySlider.fileList.openContainingFolder",
+          "when": "false"
         }
       ],
       "editor/title": [
@@ -103,6 +286,108 @@
           "command": "historySlider.showBranchHistory",
           "when": "scmProvider == git",
           "group": "navigation@90"
+        }
+      ],
+      "webview/context": [
+        {
+          "command": "historySlider.fileList.openDiff",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "historySlider.fileList.openHistory",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file'",
+          "group": "navigation@2"
+        },
+        {
+          "command": "historySlider.fileList.openFile",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && !hsDeleted",
+          "group": "navigation@3"
+        },
+        {
+          "command": "historySlider.fileList.markViewed",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && !hsViewed",
+          "group": "2_review@1"
+        },
+        {
+          "command": "historySlider.fileList.markNotViewed",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsViewed",
+          "group": "2_review@1"
+        },
+        {
+          "command": "historySlider.fileList.markViewed",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'folder' && !hsViewed",
+          "group": "2_review@1"
+        },
+        {
+          "command": "historySlider.fileList.markNotViewed",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'folder' && hsSomeViewed",
+          "group": "2_review@2"
+        },
+        {
+          "command": "historySlider.fileList.markAllNotViewed",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/",
+          "group": "2_review@3"
+        },
+        {
+          "command": "historySlider.fileList.openInPullRequest",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsPr && hsRemote == 'github'",
+          "group": "3_remote@1"
+        },
+        {
+          "command": "historySlider.fileList.openInMergeRequest",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsPr && hsRemote == 'gitlab'",
+          "group": "3_remote@1"
+        },
+        {
+          "command": "historySlider.fileList.openOnGitHub",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsRemote == 'github'",
+          "group": "3_remote@2"
+        },
+        {
+          "command": "historySlider.fileList.openOnGitLab",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsRemote == 'gitlab'",
+          "group": "3_remote@2"
+        },
+        {
+          "command": "historySlider.fileList.copyPermalink",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsRemote",
+          "group": "3_remote@3"
+        },
+        {
+          "command": "historySlider.fileList.copyPath",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/",
+          "group": "6_copypath@1"
+        },
+        {
+          "command": "historySlider.fileList.copyRelativePath",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/",
+          "group": "6_copypath@2"
+        },
+        {
+          "command": "historySlider.fileList.copyOldRelativePath",
+          "when": "webviewId == 'historySlider.branch' && webviewSection == 'file' && hsRenamed",
+          "group": "6_copypath@3"
+        },
+        {
+          "command": "historySlider.fileList.revealInExplorer",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/",
+          "group": "7_reveal@1"
+        },
+        {
+          "command": "historySlider.fileList.revealInFinder",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/ && isMac",
+          "group": "7_reveal@2"
+        },
+        {
+          "command": "historySlider.fileList.revealInFileExplorer",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/ && isWindows",
+          "group": "7_reveal@2"
+        },
+        {
+          "command": "historySlider.fileList.openContainingFolder",
+          "when": "webviewId == 'historySlider.branch' && webviewSection =~ /^(file|folder)$/ && !isMac && !isWindows",
+          "group": "7_reveal@2"
         }
       ]
     },
@@ -184,6 +469,27 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Show the History Slider button in the editor title bar."
+        },
+        "historySlider.lookUpPullRequests": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Find the branch's pull request (GitHub) or merge request (GitLab) and show it in the Branch History Slider. Public repositories need no sign-in. For private ones, sign in to GitHub in VS Code (**History Slider: Sign In to GitHub for Pull Requests**) or store a GitLab token (**History Slider: Set GitLab Access Token**)."
+        },
+        "historySlider.gitlabHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Host names of self-hosted GitLab instances, like `git.example.com`. Hosts with `gitlab` in their name are recognised without being listed."
+        },
+        "historySlider.githubEnterpriseHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Host names of GitHub Enterprise Server instances, like `github.example.com`, for links to files and pull requests."
         }
       }
     }

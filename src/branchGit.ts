@@ -407,6 +407,7 @@ export function toFileChanges(raws: RawEntry[], nums: NumEntry[], wsNums: NumEnt
     }
     if (untracked?.has(raw.dstPath) && raw.status !== 'D') file.untracked = true;
     if (submodule) file.submodule = true;
+    if (raw.status !== 'D' && !ZERO_OID.test(raw.dstOid)) file.newOid = raw.dstOid;
     files.push(file);
   }
   return files;
@@ -509,7 +510,28 @@ export async function repoDiff(git: string, root: string, oldSide: DiffSide, new
   ]);
   const { raws, nums } = parseRawNumstat(full);
   const wsNums = ws === undefined ? undefined : parseRawNumstat(ws).nums;
-  return toFileChanges(raws, nums, wsNums, untracked);
+  const files = toFileChanges(raws, nums, wsNums, untracked);
+  if (newSide.kind === 'working') await hashWorkingFiles(git, root, files);
+  return files;
+}
+
+/**
+ * Fills in `newOid` for files in the working tree: the blob `git add` would
+ * store, so a file marked as viewed stays viewed once it is committed as it is.
+ */
+export async function hashWorkingFiles(git: string, root: string, files: FileChange[]): Promise<void> {
+  const todo = files.filter((f) => f.status !== 'D' && !f.submodule && !f.newOid && !/[\r\n]/.test(f.path));
+  if (!todo.length) return;
+  try {
+    const out = await runGitText(git, ['hash-object', '--stdin-paths'], root, todo.map((f) => f.path).join('\n') + '\n');
+    const oids = out.split('\n');
+    todo.forEach((f, i) => {
+      const oid = oids[i]?.trim();
+      if (oid && /^[0-9a-f]{40,64}$/.test(oid)) f.newOid = oid;
+    });
+  } catch {
+    // Only used to remember what was viewed; without it, viewed files are matched by their line counts.
+  }
 }
 
 export interface WorkingStatus {

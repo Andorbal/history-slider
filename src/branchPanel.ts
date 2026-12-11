@@ -4,6 +4,17 @@ import { listRefs } from './branchGit';
 import { BranchHistory } from './branchHistory';
 import { gitPath, onRepositoryChange } from './gitExtension';
 import { HistoryPanel, readDiffOptions } from './historyPanel';
+import {
+  PROVIDER_LABEL,
+  branchRemote,
+  fileUrl,
+  findPullRequest,
+  parseRemoteUrl,
+  pullRequestFileUrl,
+  remoteUrl,
+  type HostOptions,
+  type RemoteRepo,
+} from './remote';
 import { revisionUri } from './revisionProvider';
 import {
   DEFAULT_FILTERS,
@@ -12,6 +23,11 @@ import {
   type BranchPanelState,
   type BranchWebviewMessage,
   type FilterState,
+  type MenuAction,
+  type PullRequestInfo,
+  type RemoteInfo,
+  type RowContext,
+  type ViewedFiles,
 } from './shared/branchProtocol';
 import { BUILD_ID } from './shared/build';
 import { STAGED_ID, WORKING_ID } from './shared/protocol';
@@ -19,6 +35,46 @@ import { makeNonce, webviewHtml } from './webviewHtml';
 
 export const BRANCH_VIEW_TYPE = 'historySlider.branch';
 const FILTERS_KEY = 'historySlider.branchFilters';
+const VIEWED_KEY = 'historySlider.viewed';
+export const GITLAB_TOKEN_KEY = 'historySlider.gitlabToken';
+
+/** What the file list's context menu can do: the webview's actions, and those the extension does itself. */
+export type FileMenuAction =
+  | MenuAction
+  | 'copyPath'
+  | 'copyRelativePath'
+  | 'copyOldRelativePath'
+  | 'revealInExplorer'
+  | 'revealInOS';
+
+/** The context menu's commands (contributed to webview/context in package.json). */
+export const FILE_MENU_COMMANDS: [string, FileMenuAction][] = [
+  ['historySlider.fileList.openDiff', 'openDiff'],
+  ['historySlider.fileList.openHistory', 'openHistory'],
+  ['historySlider.fileList.openFile', 'openFile'],
+  ['historySlider.fileList.markViewed', 'markViewed'],
+  ['historySlider.fileList.markNotViewed', 'markNotViewed'],
+  ['historySlider.fileList.markAllNotViewed', 'markAllNotViewed'],
+  ['historySlider.fileList.openInPullRequest', 'openInPullRequest'],
+  ['historySlider.fileList.openInMergeRequest', 'openInPullRequest'],
+  ['historySlider.fileList.openOnGitHub', 'openOnRemote'],
+  ['historySlider.fileList.openOnGitLab', 'openOnRemote'],
+  ['historySlider.fileList.copyPermalink', 'copyPermalink'],
+  ['historySlider.fileList.copyPath', 'copyPath'],
+  ['historySlider.fileList.copyRelativePath', 'copyRelativePath'],
+  ['historySlider.fileList.copyOldRelativePath', 'copyOldRelativePath'],
+  ['historySlider.fileList.revealInExplorer', 'revealInExplorer'],
+  ['historySlider.fileList.revealInFinder', 'revealInOS'],
+  ['historySlider.fileList.revealInFileExplorer', 'revealInOS'],
+  ['historySlider.fileList.openContainingFolder', 'revealInOS'],
+];
+
+function hostOptions(): HostOptions {
+  return {
+    githubHosts: config().get<string[]>('githubEnterpriseHosts', []),
+    gitlabHosts: config().get<string[]>('gitlabHosts', []),
+  };
+}
 
 function config() {
   return vscode.workspace.getConfiguration('historySlider');
@@ -46,6 +102,12 @@ export class BranchPanel {
   private initializing?: Promise<void>;
   private repoTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
+  /** The branch's remote on GitHub or GitLab, and its pull request (or merge request) once found. */
+  private remote?: RemoteRepo;
+  private pr?: PullRequestInfo;
+  private prLookup = 0;
+  /** Look the pull request up again on the next load, rather than reuse the one found. */
+  private refreshPr = false;
 
   static show(context: vscode.ExtensionContext, root: string, options: BranchOpenOptions = {}): BranchPanel {
     const existing = BranchPanel.panels.get(root);
@@ -97,6 +159,30 @@ export class BranchPanel {
     for (const p of BranchPanel.panels.values()) void p.initialize();
   }
 
+  /** Runs a command from the file list's context menu, on the panel it was opened in. */
+  static async menu(action: FileMenuAction, ctx: RowContext | undefined): Promise<void> {
+    if (!ctx || typeof ctx.path !== 'string') return;
+    const panels = [...BranchPanel.panels.values()];
+    const panel = panels.find((p) => vscode.Uri.file(p.root).toString() === ctx.repo) ?? panels.find((p) => p.panel.active);
+    if (!panel) return;
+    try {
+      await panel.onMenu(action, ctx);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`History Slider: ${(err as Error).message}`);
+    }
+  }
+
+  /** The GitLab instances the open panels show, for the token command to offer. */
+  static gitlabHosts(): string[] {
+    const hosts = [...BranchPanel.panels.values()].map((p) => p.remote).filter((r) => r?.provider === 'gitlab').map((r) => r!.host);
+    return [...new Set(hosts)];
+  }
+
+  /** Looks up every panel's pull request again, e.g. after signing in. */
+  static refreshPullRequests(): void {
+    for (const p of BranchPanel.panels.values()) void p.lookUpPullRequest(true);
+  }
+
   private static webviewOptions(extensionUri: vscode.Uri): vscode.WebviewPanelOptions & vscode.WebviewOptions {
     return {
       enableScripts: true,
@@ -140,8 +226,11 @@ export class BranchPanel {
   private async onMessage(m: BranchWebviewMessage): Promise<void> {
     try {
       switch (m.type) {
-        case 'ready':
         case 'refresh':
+          this.refreshPr = true;
+          await this.initialize();
+          break;
+        case 'ready':
           await this.initialize();
           break;
         case 'loadMore':
@@ -191,6 +280,15 @@ export class BranchPanel {
           await this.context.globalState.update(FILTERS_KEY, rest);
           break;
         }
+        case 'saveViewed':
+          await this.saveViewed(m.branch, m.viewed);
+          break;
+        case 'openUrl':
+          if (/^https?:\/\//i.test(m.url)) await vscode.env.openExternal(vscode.Uri.parse(m.url, true));
+          break;
+        case 'remoteLink':
+          await this.remoteLink(m.stopId, m.path, m.copy);
+          break;
         case 'reloadWindow':
           await vscode.commands.executeCommand('workbench.action.reloadWindow');
           break;
@@ -198,6 +296,32 @@ export class BranchPanel {
     } catch (err) {
       void vscode.window.showErrorMessage(`History Slider: ${(err as Error).message}`);
     }
+  }
+
+  private viewedKey(branch: string): string {
+    return `${VIEWED_KEY}\0${this.root}\0${branch}`;
+  }
+
+  private viewed(branch: string): ViewedFiles {
+    return this.context.workspaceState.get<ViewedFiles>(this.viewedKey(branch)) ?? {};
+  }
+
+  private async saveViewed(branch: string, viewed: ViewedFiles): Promise<void> {
+    await this.context.workspaceState.update(this.viewedKey(branch), Object.keys(viewed).length ? viewed : undefined);
+  }
+
+  private remoteInfo(): RemoteInfo | undefined {
+    const r = this.remote;
+    return r && { provider: r.provider, label: PROVIDER_LABEL[r.provider], webUrl: r.webUrl };
+  }
+
+  /** Finds where the branch is pushed, on GitHub or GitLab. */
+  private async resolveRemote(h: BranchHistory): Promise<RemoteRepo | undefined> {
+    const upstream = h.refs.find((r) => r.ref === h.branch.ref)?.upstream;
+    const where = branchRemote(h.branch, upstream, h.remotes);
+    const name = where?.remote ?? (h.remotes.includes('origin') ? 'origin' : undefined);
+    const url = name && (await remoteUrl(h.options.git, h.options.root, name));
+    return url ? parseRemoteUrl(url, hostOptions()) : undefined;
   }
 
   private filters(): FilterState {
@@ -250,10 +374,13 @@ export class BranchPanel {
       return;
     }
     this.history?.dispose();
+    const sameBranch = this.history?.branch.ref === history.branch.ref;
     this.history = history;
     this.branchRef = history.branch.ref;
     this.baseSha = undefined;
     this.panel.title = `Branch: ${history.branch.name}`;
+    this.remote = await this.resolveRemote(history).catch(() => undefined);
+    if (!sameBranch) this.pr = undefined;
     this.post({
       type: 'init',
       payload: {
@@ -268,8 +395,64 @@ export class BranchPanel {
         selection: pending.selection,
         selectedPath: pending.selectedPath,
         reset: pending.reset,
+        viewed: this.viewed(history.branch.ref),
+        remote: this.remoteInfo(),
       },
     });
+    void this.lookUpPullRequest(!sameBranch || this.refreshPr);
+    this.refreshPr = false;
+  }
+
+  /**
+   * Finds the branch's pull request (GitHub) or merge request (GitLab), and
+   * tells the panel. Public repositories need no sign-in; private ones use the
+   * GitHub account VS Code is signed in to, or a GitLab token (see the
+   * historySlider.setGitLabToken command). Failing is fine: the panel works without it.
+   */
+  private async lookUpPullRequest(force: boolean): Promise<void> {
+    const h = this.history;
+    const seq = ++this.prLookup;
+    if (!h || !config().get('lookUpPullRequests', true)) {
+      this.pr = undefined;
+      this.post({ type: 'pullRequest', pr: undefined });
+      return;
+    }
+    if (this.pr && !force) {
+      this.post({ type: 'pullRequest', pr: this.pr });
+      return;
+    }
+    const upstream = h.refs.find((r) => r.ref === h.branch.ref)?.upstream;
+    const where = branchRemote(h.branch, upstream, h.remotes);
+    if (!where) return;
+    const push = await remoteUrl(h.options.git, h.options.root, where.remote).then((u) => u && parseRemoteUrl(u, hostOptions()));
+    if (!push) return;
+    // A pull request from a fork is opened on the repository it was forked from.
+    const candidates = [where.remote, 'upstream', 'origin'].filter((r, i, all) => h.remotes.includes(r) && all.indexOf(r) === i);
+    let found: PullRequestInfo | undefined;
+    for (const name of candidates) {
+      const repo = name === where.remote ? push : await remoteUrl(h.options.git, h.options.root, name).then((u) => u && parseRemoteUrl(u, hostOptions()));
+      if (!repo) continue;
+      try {
+        found = await findPullRequest(repo, where.branch, push.provider === 'github' ? push.path.split('/')[0] : undefined, { token: await this.token(repo) });
+      } catch {
+        found = undefined;
+      }
+      if (found) break;
+    }
+    if (seq !== this.prLookup || h !== this.history || this.disposed) return;
+    this.pr = found;
+    this.post({ type: 'pullRequest', pr: found });
+  }
+
+  private async token(repo: RemoteRepo): Promise<string | undefined> {
+    if (repo.provider === 'gitlab') return this.context.secrets.get(`${GITLAB_TOKEN_KEY}:${repo.host}`);
+    try {
+      const providerId = repo.host === 'github.com' ? 'github' : 'github-enterprise';
+      const session = await vscode.authentication.getSession(providerId, ['repo'], { silent: true });
+      return session?.accessToken;
+    } catch {
+      return undefined;
+    }
   }
 
   private async setLevel(level: number, selection?: [string, string]): Promise<void> {
@@ -296,9 +479,12 @@ export class BranchPanel {
         filters: this.filters(),
         build: BUILD_ID,
         selection,
+        viewed: this.viewed(h.branch.ref),
+        remote: this.remoteInfo(),
       },
     });
     this.pending = {};
+    if (this.pr) this.post({ type: 'pullRequest', pr: this.pr });
   }
 
   private async loadMore(): Promise<void> {
@@ -410,6 +596,88 @@ export class BranchPanel {
       { start: from && to ? [from, to] : undefined, rev, revLabel: rev ? h.branch.name : undefined },
       vscode.ViewColumn.Beside,
     );
+  }
+
+  // ---- the file list's context menu ----
+
+  private async onMenu(action: FileMenuAction, ctx: RowContext): Promise<void> {
+    const rel = ctx.path;
+    const abs = (p: string) => path.join(this.root, ...p.split('/'));
+    const relative = (p: string) => {
+      const sep = vscode.workspace.getConfiguration('explorer').get<string>('copyRelativePathSeparator', 'auto');
+      return sep === '\\' || (sep === 'auto' && process.platform === 'win32') ? p.replace(/\//g, '\\') : p;
+    };
+    const copy = async (text: string, label: string) => {
+      await vscode.env.clipboard.writeText(text);
+      vscode.window.setStatusBarMessage(`Copied ${label}`, 2000);
+    };
+    switch (action) {
+      case 'copyPath':
+        await copy(rel ? abs(rel) : this.root, 'path');
+        return;
+      case 'copyRelativePath':
+        await copy(relative(rel), 'relative path');
+        return;
+      case 'copyOldRelativePath':
+        if (ctx.oldPath) await copy(relative(ctx.oldPath), 'relative path before the rename');
+        return;
+      case 'revealInExplorer':
+        await vscode.commands.executeCommand('revealInExplorer', await this.existing(abs(rel)));
+        return;
+      case 'revealInOS':
+        await vscode.commands.executeCommand('revealFileInOS', await this.existing(abs(rel)));
+        return;
+      case 'openFile': {
+        const uri = vscode.Uri.file(abs(rel));
+        try {
+          await vscode.workspace.fs.stat(uri);
+        } catch {
+          void vscode.window.showInformationMessage(`History Slider: ${rel} isn't in the working tree.`);
+          return;
+        }
+        await vscode.commands.executeCommand('vscode.open', uri);
+        return;
+      }
+      case 'openInPullRequest':
+        if (this.pr) await vscode.env.openExternal(vscode.Uri.parse(pullRequestFileUrl(this.pr, rel), true));
+        return;
+      default:
+        this.post({ type: 'menu', action, path: rel, section: ctx.webviewSection });
+    }
+  }
+
+  /** The URI of a path, or of the nearest folder above it that exists (a deleted file's folder may be gone too). */
+  private async existing(p: string): Promise<vscode.Uri> {
+    for (let dir = p; dir.length >= this.root.length; dir = path.dirname(dir)) {
+      try {
+        await vscode.workspace.fs.stat(vscode.Uri.file(dir));
+        return vscode.Uri.file(dir);
+      } catch {
+        if (path.dirname(dir) === dir) break;
+      }
+    }
+    return vscode.Uri.file(this.root);
+  }
+
+  /** Opens the file as it is at a stop on GitHub or GitLab, or copies that link. */
+  private async remoteLink(stopId: string, file: string, copy: boolean): Promise<void> {
+    const h = this.history;
+    const repo = this.remote;
+    if (!h || !repo) return;
+    // The staged and working copies aren't on the remote: link to the branch's newest commit.
+    const sha = stopId === STAGED_ID || stopId === WORKING_ID ? h.branch.sha : stopId;
+    const url = fileUrl(repo, sha, file);
+    if (!(await h.isPushed(sha))) {
+      void vscode.window.showWarningMessage(
+        `History Slider: ${sha.slice(0, 7)} isn't on any remote branch yet, so this link to ${PROVIDER_LABEL[repo.provider]} won't work until it is pushed.`,
+      );
+    }
+    if (copy) {
+      await vscode.env.clipboard.writeText(url);
+      vscode.window.setStatusBarMessage('Copied permalink', 2000);
+    } else {
+      await vscode.env.openExternal(vscode.Uri.parse(url, true));
+    }
   }
 
   private scheduleRepositoryCheck(): void {

@@ -192,7 +192,7 @@ export class DiffView {
     this.afterDiff = undefined;
     this.setEditable(false);
     this.editor.setModel({ original: this.empty[0], modified: this.empty[1] });
-    for (const m of this.models.values()) m.dispose();
+    for (const m of this.models.values()) disposeLater(m);
     this.models.clear();
   }
 
@@ -201,7 +201,7 @@ export class DiffView {
     const model = this.models.get(id);
     const current = this.editor.getModel();
     if (!model || current?.original === model || current?.modified === model) return;
-    model.dispose();
+    disposeLater(model);
     this.models.delete(id);
   }
 
@@ -329,10 +329,19 @@ export class DiffView {
     for (const [key, model] of this.models) {
       if (this.models.size <= MAX_MODELS) break;
       if (keep.has(model)) continue;
-      model.dispose();
+      disposeLater(model);
       this.models.delete(key);
     }
   }
+}
+
+/**
+ * Disposes a model that is no longer shown, after a moment: the diff worker
+ * may still be comparing it, and fails ("no diff result available") if it
+ * disappears mid-way.
+ */
+function disposeLater(model: monaco.editor.ITextModel): void {
+  setTimeout(() => model.dispose(), 3000);
 }
 
 /** Replaces a model's text with a single minimal edit so cursor and scroll position survive. */

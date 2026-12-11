@@ -1,7 +1,8 @@
 /** The branch view's list of changed files: a virtualized tree or flat list with keyboard support. */
-import type { ChangeKind, FileChange } from '../src/shared/branchProtocol';
-import { basename, dirname, type Row } from './fileFilter';
+import type { ChangeKind, FileChange, RowContext } from '../src/shared/branchProtocol';
+import { basename, dirname, type DirNode, type Row } from './fileFilter';
 import { escapeHtml } from './format';
+import type { ViewedStatus } from './review';
 
 export const ROW_HEIGHT = 22;
 const OVERSCAN = 8;
@@ -32,6 +33,17 @@ export interface FileListEvents {
   /** The row's button: open in VS Code's diff editor. */
   openDiff(file: FileChange): void;
   toggleDir(path: string): void;
+  /** The row's checkbox: mark the file as viewed, or not. */
+  toggleViewed(file: FileChange): void;
+}
+
+/** What the list shows about each row beyond the change itself. */
+export interface RowLook {
+  viewed(file: FileChange): ViewedStatus;
+  /** 'all' when every file in the folder is viewed, 'some' when some are. */
+  dirViewed(dir: DirNode): 'all' | 'some' | undefined;
+  /** The row's `data-vscode-context`, for VS Code's context menu. */
+  context(row: Row): RowContext | undefined;
 }
 
 /** Short tags that say more than the status letter. */
@@ -78,7 +90,10 @@ export class FileList {
   private version = 0;
   private rendered = '';
 
-  constructor(private readonly events: FileListEvents) {
+  constructor(
+    private readonly events: FileListEvents,
+    private readonly look?: RowLook,
+  ) {
     this.el = document.createElement('div');
     this.el.className = 'file-list';
     this.el.tabIndex = 0;
@@ -91,6 +106,7 @@ export class FileList {
     this.el.addEventListener('click', (e) => this.onClick(e));
     this.el.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     this.el.addEventListener('keydown', (e) => this.onKey(e));
+    this.el.addEventListener('contextmenu', (e) => this.onContextMenu(e));
     this.el.addEventListener('focus', () => {
       if (this.focusIndex < 0 && this.rows.length) this.setFocus(Math.max(0, this.indexOfKey(this.selectedKey)), false);
       this.schedule();
@@ -108,6 +124,20 @@ export class FileList {
     this.focusIndex = this.indexOfKey(focusedKey ?? this.selectedKey);
     this.spacer.style.height = `${rows.length * ROW_HEIGHT}px`;
     this.render();
+  }
+
+  /** Renders every row again, e.g. after files were marked as viewed. */
+  refresh(): void {
+    this.version++;
+    this.render();
+  }
+
+  /** The file `delta` file rows away from the row with `key` (or from where it was). */
+  neighbor(key: string | undefined, delta: 1 | -1): FileChange | undefined {
+    const files = this.rows.filter((r) => r.type === 'file');
+    const at = files.findIndex((r) => r.key === key);
+    if (at < 0) return files[delta > 0 ? 0 : files.length - 1]?.file;
+    return files[at + delta]?.file;
   }
 
   setSelected(key: string | undefined, reveal = false): void {
@@ -183,15 +213,20 @@ export class FileList {
 
   private rowHtml(row: Row, i: number): string {
     const indent = this.mode === 'tree' ? row.depth * 12 : 0;
-    const cls = `fl-row ${row.type}`;
-    const common = `id="${this.rowId(i)}" class="${cls}" data-i="${i}" role="treeitem" aria-level="${row.depth + 1}" style="padding-left:${indent + 4}px"`;
+    const viewed = row.type === 'file' ? this.look?.viewed(row.file!) : this.look?.dirViewed(row.dir!) === 'all' ? 'viewed' : undefined;
+    const cls = `fl-row ${row.type}${viewed ? ` ${viewed}` : ''}`;
+    const context = this.look?.context(row);
+    const menu = context ? ` data-vscode-context="${escapeHtml(JSON.stringify(context))}"` : '';
+    const common = `id="${this.rowId(i)}" class="${cls}" data-i="${i}" role="treeitem" aria-level="${row.depth + 1}" style="padding-left:${indent + 4}px"${menu}`;
     if (row.type === 'dir') {
       const d = row.dir!;
+      const check = viewed ? '<span class="fl-dir-viewed hsi hsi-check" title="Every file in this folder is marked as viewed"></span>' : '';
       return `<div ${common} aria-expanded="${row.expanded}" title="${escapeHtml(d.path)}">
         <span class="fl-twisty hsi ${row.expanded ? 'hsi-chevron-down' : 'hsi-chevron-right'}"></span>
         <span class="hsi hsi-folder fl-icon"></span>
         <span class="fl-name">${escapeHtml(d.name)}</span>
         <span class="fl-count">${d.fileCount.toLocaleString()}</span>
+        ${check}
         <span class="fl-stats">${statsHtml(d.added, d.deleted)}</span>
       </div>`;
     }
@@ -201,7 +236,10 @@ export class FileList {
     const tags = tagsFor(f)
       .map((t) => `<span class="fl-tag">${escapeHtml(t)}</span>`)
       .join('');
-    const title = [f.path, f.oldPath ? `from ${f.oldPath}${f.score !== undefined && f.score < 100 ? ` (${f.score}% similar)` : ''}` : '', KINDS[f.kind].label].filter(Boolean).join('\n');
+    const viewedNote = viewed === 'viewed' ? 'Viewed' : viewed === 'changed' ? 'Viewed, but this version is different: it changed since' : '';
+    const title = [f.path, f.oldPath ? `from ${f.oldPath}${f.score !== undefined && f.score < 100 ? ` (${f.score}% similar)` : ''}` : '', KINDS[f.kind].label, viewedNote]
+      .filter(Boolean)
+      .join('\n');
     return `<div ${common} title="${escapeHtml(title)}">
       <span class="fl-twisty"></span>
       ${badgeHtml(f)}
@@ -214,6 +252,7 @@ export class FileList {
         <button data-row-action="history" title="Open in a new History Slider (Shift+Enter)"><span class="hsi hsi-history"></span></button>
         <button data-row-action="diff" title="Open in the VS Code diff editor"><span class="hsi hsi-go-to-file"></span></button>
       </span>
+      ${this.look ? viewedButton(viewed) : ''}
     </div>`;
   }
 
@@ -237,6 +276,7 @@ export class FileList {
     const file = hit.row.file!;
     if (action === 'history') this.events.openHistory(file);
     else if (action === 'diff') this.events.openDiff(file);
+    else if (action === 'viewed') this.events.toggleViewed(file);
     else this.events.select(file, 'click');
   }
 
@@ -244,6 +284,20 @@ export class FileList {
     const hit = this.rowAt(e);
     if (!hit || hit.row.type !== 'file' || (e.target as HTMLElement).closest('[data-row-action]')) return;
     this.events.openHistory(hit.row.file!);
+  }
+
+  /**
+   * The context menu key or Shift+F10 open the menu on the list itself, which
+   * has no row context. Open it on the focused row instead, as a click would.
+   */
+  private onContextMenu(e: MouseEvent): void {
+    if (e.target !== this.el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const row = this.rowsEl.querySelector<HTMLElement>(`[data-i="${this.focusIndex}"]`);
+    if (!row) return;
+    const box = row.getBoundingClientRect();
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 24, clientY: box.bottom }));
   }
 
   private setFocus(index: number, reveal = true): void {
@@ -332,4 +386,14 @@ export class FileList {
       this.selectTimer = setTimeout(() => this.events.select(target.file!, 'keyboard'), 60);
     }
   }
+}
+
+function viewedButton(viewed: ViewedStatus): string {
+  const [icon, title] =
+    viewed === 'viewed'
+      ? ['hsi-pass-filled', 'Viewed. Click to mark as not viewed (V)']
+      : viewed === 'changed'
+        ? ['hsi-history', 'Changed since you viewed it. Click to mark this version as viewed (V)']
+        : ['hsi-circle-large-outline', 'Mark as viewed (V)'];
+  return `<button class="fl-viewed" data-row-action="viewed" role="checkbox" aria-checked="${viewed === 'viewed'}" title="${title}"><span class="hsi ${icon}"></span></button>`;
 }

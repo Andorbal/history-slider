@@ -152,9 +152,22 @@ export interface FilterResult {
   matched: number;
 }
 
-export function filterFiles(files: readonly FileChange[], query: CompiledQuery, hidden: ReadonlySet<ChangeKind>): FilterResult {
+/**
+ * Applies the query, then the hidden kinds and `exclude` (files marked as
+ * viewed, when those are hidden). The kind counts are taken before either.
+ */
+export function filterFiles(
+  files: readonly FileChange[],
+  query: CompiledQuery,
+  hidden: ReadonlySet<ChangeKind>,
+  exclude?: (f: FileChange) => boolean,
+): FilterResult {
   const matched = query.empty || query.error ? [...files] : files.filter((f) => query.test(f));
-  return { shown: matched.filter((f) => !hidden.has(f.kind)), counts: countKinds(matched), matched: matched.length };
+  return {
+    shown: matched.filter((f) => !hidden.has(f.kind) && !exclude?.(f)),
+    counts: countKinds(matched),
+    matched: matched.length,
+  };
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
