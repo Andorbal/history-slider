@@ -24,6 +24,8 @@ export interface Scenario {
   build?: string | null;
   /** Options the host leaves out of init, like a host from a build that doesn't know them. */
   unknownOptions?: (keyof DiffOptions)[];
+  /** The host doesn't allow editing the working copy (the setting is off, or an older host). */
+  readOnlyWorkingCopy?: boolean;
 }
 
 const TYPES: Record<string, string> = {
@@ -72,6 +74,7 @@ export async function startHarness() {
     if ('other' in fixture) fixture.other.build = build;
     const options: Partial<DiffOptions> = fixture.init.options;
     for (const key of scenario.unknownOptions ?? []) delete options[key];
+    if (scenario.readOnlyWorkingCopy && 'editable' in fixture.init) delete fixture.init.editable;
     const theme = THEMES[scenario.theme ?? 'dark'];
     const nonce = 'harnessnonce';
     const script = `const __FIXTURE__ = ${JSON.stringify(fixture)};\nconst __SCENARIO__ = ${JSON.stringify(scenario)};\n${branch ? mockBranchHost : mockHost}`;

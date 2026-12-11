@@ -175,6 +175,11 @@
           "default": true,
           "markdownDescription": "Only show commits that change what the diff shows. Commits that just rename the file, change its mode or convert its line endings are left off the timeline. Also toggled from the panel toolbar."
         },
+        "historySlider.editWorkingCopy": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "When the newer side of a file's History Slider is the working copy, edit it right in the diff, with buttons to revert each change to the older side. Edits go to the file in VS Code (unsaved until you save)."
+        },
         "historySlider.showEditorTitleButton": {
           "type": "boolean",
           "default": true,

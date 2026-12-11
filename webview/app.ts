@@ -8,6 +8,7 @@ import {
   type InitPayload,
   type PanelState,
   type Stop,
+  type TextEdit,
   type WebviewMessage,
 } from '../src/shared/protocol';
 import { BUILD_ID } from '../src/shared/build';
@@ -47,6 +48,7 @@ const SHORTCUTS: [string, string][] = [
   ['Z', 'Toggle word wrap'],
   ['R', 'Reset to latest commit ↔ working copy'],
   ['O', 'Open this comparison in the VS Code diff editor'],
+  ['Ctrl+S / ⌘S in the diff', 'Save the working copy after editing it'],
   ['Shift+click Older', 'Load the whole history'],
 ];
 
@@ -63,6 +65,7 @@ export class App {
     | 'oldSide'
     | 'newSide'
     | 'stats'
+    | 'editTools'
     | 'diffHost'
     | 'overlay'
     | 'status'
@@ -91,6 +94,8 @@ export class App {
   private prefetchTimer?: ReturnType<typeof setTimeout>;
   private selectionTimer?: ReturnType<typeof setTimeout>;
   private toastTimer?: ReturnType<typeof setTimeout>;
+  /** Numbers the edits sent to the host, so content that doesn't include them yet is recognised. */
+  private editSeq = 0;
 
   constructor(
     container: HTMLElement,
@@ -132,6 +137,10 @@ export class App {
         <span class="hsi hsi-arrow-right compare-arrow"></span>
         <button class="side new" data-cmd="focusNew" title="Focus the new handle"></button>
         <div class="stats"></div>
+        <div class="edit-tools" hidden>
+          <button data-cmd="revertAll" title="Revert every change: make the working copy the same as the old side. Undo with Ctrl+Z."><span class="hsi hsi-discard"></span></button>
+          <button data-cmd="save" title="Save the working copy (Ctrl+S)"><span class="hsi hsi-save"></span></button>
+        </div>
         <div class="nav">
           <button data-cmd="prevChange" title="Previous change (Shift+N)"><span class="hsi hsi-arrow-up"></span></button>
           <button data-cmd="nextChange" title="Next change (N)"><span class="hsi hsi-arrow-down"></span></button>
@@ -143,6 +152,7 @@ export class App {
         <div class="help-head"><strong>Keyboard shortcuts</strong><button data-cmd="help" title="Close"><span class="hsi hsi-close"></span></button></div>
         <table>${SHORTCUTS.map(([k, v]) => `<tr><td><kbd>${escapeHtml(k)}</kbd></td><td>${escapeHtml(v)}</td></tr>`).join('')}</table>
         <p>Whichever handle is further left is always the <em>old</em> side of the diff.</p>
+        <p>When the new side is the working copy you can edit it right in the diff. Hover a change and click its arrow to revert it to the old side. Edits go to the file in VS Code, unsaved until you save.</p>
       </div>
       <div class="toast" hidden></div>`;
     const q = (sel: string) => this.root.querySelector(sel) as HTMLElement;
@@ -154,6 +164,7 @@ export class App {
       oldSide: q('.side.old'),
       newSide: q('.side.new'),
       stats: q('.stats'),
+      editTools: q('.edit-tools'),
       diffHost: q('.diff'),
       overlay: q('.overlay'),
       status: q('.status'),
@@ -198,6 +209,7 @@ export class App {
       original: () => this.diff?.editor.getModel()?.original.getValue(),
       modified: () => this.diff?.editor.getModel()?.modified.getValue(),
       cursorLine: () => this.diff?.editor.getModifiedEditor().getPosition()?.lineNumber,
+      editable: () => !!this.diff?.isEditable(),
       scrollTop: () => this.diff?.editor.getModifiedEditor().getScrollTop(),
       stopCount: () => this.stops.length,
     };
@@ -290,7 +302,10 @@ export class App {
   }
 
   private ensureDiff(): void {
-    this.diff ??= new DiffView(this.el.diffHost, this.el.overlay, this.options, (s) => this.renderStats(s));
+    this.diff ??= new DiffView(this.el.diffHost, this.el.overlay, this.options, (s) => this.renderStats(s), {
+      onEdit: (edits) => this.onEdit(edits),
+      onSave: () => this.save(),
+    });
   }
 
   private setStatus(state: 'loading' | 'error' | 'empty' | 'ready', message = ''): void {
@@ -443,7 +458,10 @@ export class App {
       let reveal = this.pendingReveal;
       this.pendingReveal = undefined;
       if (typeof reveal === 'number' && newStop.kind !== 'working') reveal = 'first';
-      this.diff.show({ id: oldStop.id, result: o }, { id: newStop.id, result: n }, reveal);
+      // Text read before the host applied everything typed here would undo the newest typing.
+      const typed = n.editSeq !== undefined && n.editSeq < this.editSeq ? this.diff.textOf(newStop.id) : undefined;
+      if (typed !== undefined) n = { ...n, text: typed };
+      this.diff.show({ id: oldStop.id, result: o }, { id: newStop.id, result: n }, reveal, this.canEdit());
     });
     clearTimeout(this.prefetchTimer);
     this.prefetchTimer = setTimeout(() => this.prefetch(), 150);
@@ -458,6 +476,23 @@ export class App {
         if (s && s.kind !== 'working' && !this.cache.has(s.id)) void this.getContent(s.id);
       }
     }
+  }
+
+  // ---- editing the working copy ----
+
+  /** The new side is the working copy, so it can be edited and its changes reverted. */
+  private canEdit(): boolean {
+    const { oldStop, newStop } = this.ordered();
+    return !!this.payload?.editable && newStop?.kind === 'working' && !newStop.missing && oldStop?.id !== newStop.id;
+  }
+
+  private onEdit(edits: TextEdit[]): void {
+    if (!edits.length) return;
+    this.post({ type: 'editWorking', seq: ++this.editSeq, edits });
+  }
+
+  private save(): void {
+    if (this.canEdit()) this.post({ type: 'saveWorking' });
   }
 
   // ---- rendering ----
@@ -488,12 +523,13 @@ export class App {
     this.el.notice.innerHTML = `<span class="hsi hsi-warning"></span><span class="notice-text">History Slider was updated while this window was open. Reload the window so that everything works.</span>${action}`;
   }
 
-  private sideHtml(stop: Stop | undefined, role: 'old' | 'new'): string {
+  private sideHtml(stop: Stop | undefined, role: 'old' | 'new', editable = false): string {
     const pill = `<span class="pill ${role}">${role.toUpperCase()}</span>`;
     if (!stop) return pill;
     if (stop.kind === 'working') {
       const note = stop.missing ? 'deleted' : stop.dirty ? 'unsaved changes' : 'on disk';
-      return `${pill}<span class="side-main">Working copy</span><span class="muted">· ${note}</span>`;
+      const edit = editable ? '<span class="hsi hsi-edit side-edit" title="Editable: type in the diff, or revert a change with the arrow beside it"></span>' : '';
+      return `${pill}<span class="side-main">Working copy</span><span class="muted">· ${note}</span>${edit}`;
     }
     if (stop.kind === 'staged') return `${pill}<span class="side-main">Staged</span><span class="muted">· index</span>`;
     const when = stop.authorDate ? relativeTime(stop.authorDate) : '';
@@ -502,8 +538,11 @@ export class App {
 
   private renderCompare(): void {
     const { oldStop, newStop } = this.ordered();
+    const editable = this.canEdit();
     this.el.oldSide.innerHTML = this.sideHtml(oldStop, 'old');
-    this.el.newSide.innerHTML = this.sideHtml(newStop, 'new');
+    this.el.newSide.innerHTML = this.sideHtml(newStop, 'new', editable);
+    this.el.editTools.hidden = !editable;
+    this.root.querySelector<HTMLButtonElement>('[data-cmd="save"]')!.disabled = !newStop?.dirty;
     this.el.oldSide.title = oldStop ? this.sideTitle(oldStop) : '';
     this.el.newSide.title = newStop ? this.sideTitle(newStop) : '';
   }
@@ -621,6 +660,12 @@ export class App {
         break;
       case 'openDiff':
         if (oldStop && newStop) this.post({ type: 'openDiff', oldId: oldStop.id, newId: newStop.id });
+        break;
+      case 'revertAll':
+        if (this.canEdit() && !this.diff?.revertAll()) this.toast('Nothing to revert: the working copy is the same as the old side.');
+        break;
+      case 'save':
+        this.save();
         break;
       case 'refresh':
         this.post({ type: 'refresh' });

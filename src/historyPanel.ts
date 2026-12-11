@@ -14,6 +14,7 @@ import {
   type InitPayload,
   type PanelState,
   type Stop,
+  type TextEdit,
   type WebviewMessage,
 } from './shared/protocol';
 
@@ -71,6 +72,10 @@ export class HistoryPanel {
   private disposed = false;
   private readonly rev?: string;
   private readonly revLabel?: string;
+  /** Edits from the panel are applied one at a time, in order. */
+  private editQueue: Promise<void> = Promise.resolve();
+  /** The last panel edit applied to the document (see `TextEdit`). */
+  private appliedEditSeq = 0;
 
   static show(
     extensionUri: vscode.Uri,
@@ -220,10 +225,46 @@ export class HistoryPanel {
         case 'reloadWindow':
           await vscode.commands.executeCommand('workbench.action.reloadWindow');
           break;
+        case 'editWorking':
+          this.queueEdit(m.seq, m.edits);
+          break;
+        case 'saveWorking':
+          await this.editQueue;
+          await this.openDocument()?.save();
+          break;
       }
     } catch (err) {
       void vscode.window.showErrorMessage(`History Slider: ${(err as Error).message}`);
     }
+  }
+
+  private canEdit(): boolean {
+    return !this.rev && this.uri.scheme === 'file' && config().get('editWorkingCopy', true);
+  }
+
+  /**
+   * Applies the panel's edits to the file's document, as if typed in an
+   * editor: the file becomes dirty until it is saved, and VS Code can undo them.
+   */
+  private queueEdit(seq: number, edits: TextEdit[]): void {
+    this.editQueue = this.editQueue.then(async () => {
+      try {
+        if (!this.canEdit()) throw new Error('Editing the working copy is turned off (historySlider.editWorkingCopy).');
+        const doc = this.openDocument() ?? (await vscode.workspace.openTextDocument(this.uri));
+        const edit = new vscode.WorkspaceEdit();
+        for (const e of edits) {
+          const range = new vscode.Range(e.startLine - 1, e.startColumn - 1, e.endLine - 1, e.endColumn - 1);
+          edit.replace(doc.uri, doc.validateRange(range), e.text);
+        }
+        if (!(await vscode.workspace.applyEdit(edit))) throw new Error('VS Code did not apply the edit.');
+      } catch (err) {
+        void vscode.window.showErrorMessage(`History Slider: could not edit ${path.basename(this.uri.fsPath)}: ${(err as Error).message}`);
+        // Make the panel take the document as it is, whatever it has shown.
+        this.scheduleWorkingCopyUpdate();
+      } finally {
+        this.appliedEditSeq = Math.max(this.appliedEditSeq, seq);
+      }
+    });
   }
 
   /** (Re)loads history and sends the full state to the webview. */
@@ -249,6 +290,7 @@ export class HistoryPanel {
       build: BUILD_ID,
       rev: this.rev,
       revLabel: this.revLabel,
+      editable: this.canEdit(),
     };
     let history: FileHistory;
     try {
@@ -381,6 +423,7 @@ export class HistoryPanel {
         build: BUILD_ID,
         rev: this.rev,
         revLabel: this.revLabel,
+        editable: this.canEdit(),
         selection: sel,
       },
     });
@@ -435,6 +478,13 @@ export class HistoryPanel {
   }
 
   private async workingContent(requestId: number): Promise<ContentResult> {
+    // Include every edit the panel has sent so far, so it can tell this text is current.
+    await this.editQueue;
+    const editSeq = this.appliedEditSeq;
+    return { ...(await this.readWorking(requestId)), editSeq };
+  }
+
+  private async readWorking(requestId: number): Promise<ContentResult> {
     const doc = this.openDocument();
     const maxBytes = this.history?.options.maxBytes ?? 5 * 1024 * 1024;
     if (doc) {
@@ -527,7 +577,8 @@ export class HistoryPanel {
     this.disposed = true;
     clearTimeout(this.workingTimer);
     clearTimeout(this.repoTimer);
-    HistoryPanel.panels.delete(this.uri.toString());
+    const key = panelKey(this.uri, this.rev);
+    if (HistoryPanel.panels.get(key) === this) HistoryPanel.panels.delete(key);
     this.history?.dispose();
     this.disposables.forEach((d) => d.dispose());
   }

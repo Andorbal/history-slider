@@ -1,5 +1,5 @@
 import * as monaco from 'monaco-editor/editor/editor.api';
-import type { ContentResult, DiffOptions } from '../src/shared/protocol';
+import type { ContentResult, DiffOptions, TextEdit } from '../src/shared/protocol';
 import { applyTheme, editorFont, onThemeChange } from './theme';
 
 export interface Side {
@@ -15,6 +15,13 @@ export interface DiffStats {
 
 /** 'first' reveals the first change; a number reveals that line of the new side. */
 export type Reveal = 'first' | number;
+
+export interface DiffHooks {
+  /** The user edited the new side (only possible while it is editable). */
+  onEdit?(edits: TextEdit[]): void;
+  /** Ctrl+S / Cmd+S in the diff. */
+  onSave?(): void;
+}
 
 const MAX_MODELS = 24;
 
@@ -46,7 +53,11 @@ export class DiffView {
   readonly editor: monaco.editor.IStandaloneDiffEditor;
   private readonly models = new Map<string, monaco.editor.ITextModel>();
   private readonly empty: [monaco.editor.ITextModel, monaco.editor.ITextModel];
-  private pending?: { old: Side; new: Side; reveal?: Reveal };
+  private pending?: { old: Side; new: Side; reveal?: Reveal; editable: boolean };
+  /** The new side can be typed in. */
+  private editable = false;
+  /** Set while the text changes for reasons other than typing (new revisions, live updates). */
+  private applying = 0;
   private frame = 0;
   private generation = 0;
   private afterDiff?: { viewState?: monaco.editor.ICodeEditorViewState | null; reveal?: Reveal };
@@ -58,6 +69,7 @@ export class DiffView {
     private readonly overlay: HTMLElement,
     options: DiffOptions,
     private readonly onStats: (stats: DiffStats | undefined) => void,
+    private readonly hooks: DiffHooks = {},
   ) {
     applyTheme(monaco);
     this.editor = monaco.editor.createDiffEditor(host, {
@@ -84,6 +96,22 @@ export class DiffView {
     });
     this.empty = [monaco.editor.createModel(''), monaco.editor.createModel('')];
     this.editor.onDidUpdateDiff(() => this.onDiffUpdated());
+    const modifiedEditor = this.editor.getModifiedEditor();
+    modifiedEditor.onDidChangeModelContent((e) => {
+      if (this.applying || !this.editable || e.isFlush) return;
+      // Monaco orders the changes from the end of the document, so every range
+      // refers to the text before the event and they can be applied together.
+      this.hooks.onEdit?.(
+        e.changes.map((c) => ({
+          startLine: c.range.startLineNumber,
+          startColumn: c.range.startColumn,
+          endLine: c.range.endLineNumber,
+          endColumn: c.range.endColumn,
+          text: c.text,
+        })),
+      );
+    });
+    modifiedEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => this.hooks.onSave?.());
     onThemeChange(() => {
       applyTheme(monaco);
       this.editor.updateOptions(editorFont());
@@ -101,9 +129,12 @@ export class DiffView {
     this.editor.updateOptions(diffOptions(options));
   }
 
-  /** Shows a diff. Coalesced to one update per animation frame so dragging stays smooth. */
-  show(oldSide: Side, newSide: Side, reveal?: Reveal): void {
-    this.pending = { old: oldSide, new: newSide, reveal: reveal ?? this.pending?.reveal };
+  /**
+   * Shows a diff. Coalesced to one update per animation frame so dragging stays
+   * smooth. `editable` lets the user type in the new side (and revert changes).
+   */
+  show(oldSide: Side, newSide: Side, reveal?: Reveal, editable = false): void {
+    this.pending = { old: oldSide, new: newSide, reveal: reveal ?? this.pending?.reveal, editable };
     if (!this.frame) {
       this.frame = requestAnimationFrame(() => {
         this.frame = 0;
@@ -115,13 +146,51 @@ export class DiffView {
   /** Updates a cached revision's text in place (used for the live working copy). */
   updateText(id: string, text: string): void {
     const model = this.models.get(id);
-    if (model) replaceText(model, text);
+    if (model) this.replace(model, text);
+  }
+
+  /** The text a cached revision has now, including anything typed into it. */
+  textOf(id: string): string | undefined {
+    return this.models.get(id)?.getValue();
+  }
+
+  isEditable(): boolean {
+    return this.editable;
+  }
+
+  /** Makes the new side the same as the old side, as one edit the user can undo. */
+  revertAll(): boolean {
+    const model = this.editor.getModel();
+    if (!this.editable || !model) return false;
+    const editor = this.editor.getModifiedEditor();
+    const text = model.original.getValue();
+    if (text === model.modified.getValue()) return false;
+    editor.pushUndoStop();
+    editor.executeEdits('historySlider.revertAll', [{ range: model.modified.getFullModelRange(), text }]);
+    editor.pushUndoStop();
+    return true;
+  }
+
+  private setEditable(editable: boolean): void {
+    if (editable === this.editable) return;
+    this.editable = editable;
+    this.editor.updateOptions({ readOnly: !editable, domReadOnly: !editable });
+  }
+
+  private replace(model: monaco.editor.ITextModel, text: string): void {
+    this.applying++;
+    try {
+      replaceText(model, text);
+    } finally {
+      this.applying--;
+    }
   }
 
   /** Drops every cached model, e.g. before showing a different file. */
   clear(): void {
     this.pending = undefined;
     this.afterDiff = undefined;
+    this.setEditable(false);
     this.editor.setModel({ original: this.empty[0], modified: this.empty[1] });
     for (const m of this.models.values()) m.dispose();
     this.models.clear();
@@ -168,6 +237,7 @@ export class DiffView {
     if (problem) {
       this.overlay.textContent = problem;
       this.overlay.hidden = false;
+      this.setEditable(false);
       this.editor.setModel({ original: this.empty[0], modified: this.empty[1] });
       this.onStats(undefined);
       return;
@@ -177,6 +247,8 @@ export class DiffView {
     const originalKey = p.old.id === p.new.id ? `${p.old.id}#twin` : p.old.id;
     const original = this.model(originalKey, p.old.result.text!);
     const modified = this.model(p.new.id, p.new.result.text!);
+    // The same revision on both sides has nothing to revert to.
+    this.setEditable(p.editable && p.old.id !== p.new.id);
     const current = this.editor.getModel();
     if (current?.original === original && current.modified === modified) {
       if (p.reveal) this.reveal(p.reveal);
@@ -239,7 +311,7 @@ export class DiffView {
     const existing = this.models.get(key);
     if (existing) {
       // Revisions starting with "::" (working copy, staged) can change; commits never do.
-      if (key.startsWith('::')) replaceText(existing, text);
+      if (key.startsWith('::')) this.replace(existing, text);
       this.models.delete(key);
       this.models.set(key, existing);
       return existing;

@@ -25,7 +25,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('historySlider')) return;
-      const historyKeys = ['pageSize', 'followRenames', 'firstParentOnly', 'showStaged', 'maxFileSizeMB'];
+      const historyKeys = ['pageSize', 'followRenames', 'firstParentOnly', 'showStaged', 'maxFileSizeMB', 'editWorkingCopy'];
       if (historyKeys.some((k) => e.affectsConfiguration(`historySlider.${k}`))) {
         HistoryPanel.reloadAll();
         BranchPanel.reloadAll();

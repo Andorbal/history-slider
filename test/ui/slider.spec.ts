@@ -25,6 +25,7 @@ interface Debug {
   cursorLine(): number | undefined;
   scrollTop(): number | undefined;
   stopCount(): number;
+  editable(): boolean;
 }
 
 async function open(page: Page, scenario: Scenario = {}): Promise<string[]> {
@@ -492,4 +493,107 @@ test('the filter follows the setting when it changes in VS Code', async ({ page 
   await expect(page.locator('input[data-option="contentChangesOnly"]')).not.toBeChecked();
   // The host already knows; nothing is sent back.
   expect((await sent(page)).filter((m) => m.type === 'setOption')).toEqual([]);
+});
+
+// ---- editing the working copy ----
+
+const hostContent = (page: Page, id: string) => page.evaluate((i) => (window as unknown as { __host: { content(id: string): string } }).__host.content(i), id);
+
+/** Puts the cursor at the end of a line of the new side and types. */
+async function typeAtLine(page: Page, line: number, text: string) {
+  const editor = page.locator('.editor.modified');
+  await editor.locator('.view-line').first().click();
+  await page.keyboard.press('ControlOrMeta+Home');
+  for (let i = 1; i < line; i++) await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('End');
+  await page.keyboard.type(text);
+}
+
+test('the working copy can be edited in the diff, and the edits reach the file', async ({ page }) => {
+  const problems = await open(page);
+  await waitForDiff(page);
+  expect(await debug(page, (d) => d.editable())).toBe(true);
+  await expect(page.locator('.edit-tools')).toBeVisible();
+  await expect(page.locator('.side.new .side-edit')).toBeVisible();
+
+  await typeAtLine(page, 1, ' // edited here');
+  await expect.poll(() => debug(page, (d) => d.modified()?.split('\n')[0])).toBe('import { compute } from "./compute"; // edited here');
+  // The host applied the edits in order, and its echo doesn't undo any typing.
+  await expect.poll(() => hostContent(page, WORKING_ID)).toContain('"./compute"; // edited here');
+  await page.waitForTimeout(300);
+  expect(await debug(page, (d) => d.modified()?.split('\n')[0])).toBe('import { compute } from "./compute"; // edited here');
+  const edits = (await sent(page)).filter((m) => m.type === 'editWorking') as Extract<WebviewMessage, { type: 'editWorking' }>[];
+  expect(edits.length).toBeGreaterThan(5);
+  expect(edits.map((e) => e.seq)).toEqual(edits.map((_, i) => i + 1));
+
+  // Ctrl+S in the diff saves the file.
+  await expect(page.locator('.side.new')).toContainText('unsaved changes');
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(async () => (await sent(page)).some((m) => m.type === 'saveWorking')).toBe(true);
+  await expect(page.locator('.side.new')).toContainText('on disk');
+  await expect(page.locator('[data-cmd="save"]')).toBeDisabled();
+  expect(problems).toEqual([]);
+});
+
+test('typing faster than the host answers never loses keystrokes', async ({ page }) => {
+  const problems = await open(page, { contentDelay: 150 });
+  await waitForDiff(page);
+  await typeAtLine(page, 1, ' // one two three four five six');
+  await page.waitForTimeout(800);
+  expect(await debug(page, (d) => d.modified()?.split('\n')[0])).toBe('import { compute } from "./compute"; // one two three four five six');
+  expect(await hostContent(page, WORKING_ID)).toBe(await debug(page, (d) => d.modified()));
+  expect(problems).toEqual([]);
+});
+
+test('each change can be reverted to the old side from the gutter, or all of them at once', async ({ page }) => {
+  const problems = await open(page);
+  await waitForDiff(page);
+  const original = (await debug(page, (d) => d.original()))!;
+  const changes = async () => Number(/(\d+) changes?/.exec((await page.locator('.stats .muted', { hasText: 'change' }).textContent()) ?? '')?.[1] ?? 0);
+  await expect.poll(changes).toBe(3);
+
+  // Monaco's own "Revert Block" button beside a change.
+  await page.locator('.editor.modified .view-line', { hasText: 'answer = 42' }).hover();
+  await page.locator('.monaco-diff-editor .gutterItem .action-label[aria-label="Revert Block"]').first().click();
+  await expect.poll(changes).toBe(2);
+  const reverted = await debug(page, (d) => d.modified());
+  await expect.poll(() => hostContent(page, WORKING_ID)).toBe(reverted);
+
+  // The toolbar's revert makes the working copy the same as the old side.
+  await page.locator('[data-cmd="revertAll"]').click();
+  await expect(page.locator('.stats')).toContainText('no changes');
+  expect(await debug(page, (d) => d.modified())).toBe(original);
+  await expect.poll(() => hostContent(page, WORKING_ID)).toBe(original);
+
+  // And it can be undone like any other edit.
+  await page.locator('.editor.modified .view-line').first().click();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect.poll(changes).toBe(2);
+  await expect.poll(() => hostContent(page, WORKING_ID)).toBe(reverted);
+  expect(problems).toEqual([]);
+});
+
+test('only the working copy is editable, and only as the new side', async ({ page }) => {
+  const problems = await open(page);
+  await waitForDiff(page);
+  expect(await debug(page, (d) => d.editable())).toBe(true);
+  // Commit ↔ staged: nothing to edit.
+  await drag(page, 'new', stops.length - 2);
+  await waitForDiff(page);
+  expect((await debug(page, (d) => d.ordered()))[1]).toBe(STAGED_ID);
+  expect(await debug(page, (d) => d.editable())).toBe(false);
+  await expect(page.locator('.edit-tools')).toBeHidden();
+  await page.locator('.editor.modified .view-line').first().click();
+  await page.keyboard.type('nope');
+  expect(await debug(page, (d) => d.modified())).not.toContain('nope');
+  expect((await sent(page)).some((m) => m.type === 'editWorking')).toBe(false);
+  expect(problems).toEqual([]);
+});
+
+test('a host that does not allow editing keeps the working copy read-only', async ({ page }) => {
+  const problems = await open(page, { readOnlyWorkingCopy: true });
+  await waitForDiff(page);
+  expect(await debug(page, (d) => d.editable())).toBe(false);
+  await expect(page.locator('.edit-tools')).toBeHidden();
+  expect(problems).toEqual([]);
 });
