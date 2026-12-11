@@ -152,6 +152,8 @@ export function buildFixture(o: FixtureOptions = {}): Fixture {
         contentChangesOnly: true,
       },
       pageSize,
+      editable: true,
+      canStage: true,
       selection: [newest.length ? newest[newest.length - 1].id : WORKING_ID, WORKING_ID],
     },
     pages,

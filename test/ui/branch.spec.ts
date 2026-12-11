@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { BranchPanelState, BranchWebviewMessage } from '../../src/shared/branchProtocol';
+import type { BranchHostMessage, BranchPanelState, BranchWebviewMessage, PullRequestInfo, ReviewThread, RowContext } from '../../src/shared/branchProtocol';
 import { WORKING_ID } from '../../src/shared/protocol';
 import { buildBranchFixture } from './branchFixture';
 import { startHarness, type Scenario } from './harness';
@@ -31,6 +31,9 @@ interface Debug {
   modified(): string | undefined;
   stopCount(): number;
   stopIds(): string[];
+  viewed(): Record<string, string>;
+  editable(): boolean;
+  zones(): string[];
 }
 
 async function open(page: Page, scenario: Scenario = {}): Promise<string[]> {
@@ -351,4 +354,304 @@ test('the list keeps up while a handle is dragged, asking for one diff at a time
   // The drag passed 11 stops, but slow diffs were not all asked for.
   const diffs = (await sent(page)).filter((m) => m.type === 'getDiff');
   expect(diffs.length).toBeLessThan(8);
+});
+
+// ---- reviewing ----
+
+const hostSend = (page: Page, msg: BranchHostMessage) => page.evaluate((m) => (window as unknown as { __host: { send(m: unknown): void } }).__host.send(m), msg);
+const hostViewed = (page: Page) => page.evaluate(() => (window as unknown as { __host: { viewed(): Record<string, string> | undefined } }).__host.viewed());
+const contextOf = async (page: Page, name: string): Promise<RowContext> => JSON.parse((await row(page, name).getAttribute('data-vscode-context'))!);
+const folder = (page: Page, name: string) => page.locator('.fl-row.dir').filter({ has: page.locator('.fl-name', { hasText: new RegExp(`^${name}$`) }) });
+
+test('files can be marked as viewed, hidden and brought back', async ({ page }) => {
+  const problems = await open(page);
+  await settled(page);
+  const toggle = page.locator('.viewed-toggle');
+  await expect(toggle).toContainText('0/48 viewed');
+
+  // The row's checkbox.
+  await row(page, 'guide.md').hover();
+  await row(page, 'guide.md').locator('.fl-viewed').click();
+  await expect(row(page, 'guide.md')).toHaveClass(/\bviewed\b/);
+  await expect(toggle).toContainText('1/48 viewed');
+  await expect.poll(() => hostViewed(page)).toHaveProperty(['docs/guide.md']);
+  // A folder whose files are all viewed is ticked.
+  await expect(folder(page, 'docs')).toHaveClass(/\bviewed\b/);
+
+  // V marks the file in the pane as viewed and moves on to the next one.
+  await row(page, 'mod03.ts').click();
+  await expect(page.locator('.pane-name')).toHaveText('mod03.ts');
+  await page.keyboard.press('v');
+  await expect(row(page, 'mod03.ts')).toHaveClass(/\bviewed\b/);
+  await expect(page.locator('.pane-name')).toHaveText('mod04.ts');
+  await expect(toggle).toContainText('2/48 viewed');
+  // The pane's checkbox says so too, and unmarks it.
+  await row(page, 'mod03.ts').click();
+  await expect(page.locator('.viewed-check')).toHaveAttribute('aria-checked', 'true');
+  await page.locator('.viewed-check').click();
+  await expect(row(page, 'mod03.ts')).not.toHaveClass(/\bviewed\b/);
+  await page.keyboard.press('v');
+
+  // Hide the viewed files, and bring them back with Shift+V.
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => debug(page, (d) => d.shownFiles())).not.toContain('docs/guide.md');
+  expect(await debug(page, (d) => d.shownFiles())).not.toContain('packages/core/src/mod03.ts');
+  await expect(page.locator('.files-count')).toContainText('46 of 48 files');
+  await page.locator('.file-list').focus();
+  await page.keyboard.press('Shift+V');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('.files-count')).toHaveText('48 files');
+  await expect.poll(async () => (await sent(page)).filter((m) => m.type === 'saveFilters').pop()).toMatchObject({ filters: { hideViewed: false } });
+  expect(problems).toEqual([]);
+});
+
+test('viewed files come back with the branch, and say when they changed since', async ({ page }) => {
+  const problems = await open(page);
+  await settled(page);
+  // Viewed between feature-a and the newest commit...
+  await row(page, 'mod03.ts').click();
+  await page.locator('.viewed-check').click();
+  await expect(row(page, 'mod03.ts')).toHaveClass(/\bviewed\b/);
+  // Like V, the pane's checkbox moves on to the next file.
+  await expect(page.locator('.pane-name')).toHaveText('mod04.ts');
+  await row(page, 'mod03.ts').click();
+  const viewed = await debug(page, (d) => d.viewed());
+  // ...is a different version of the file at b2.
+  await drag(page, 'new', 2);
+  await settled(page);
+  await expect(row(page, 'mod03.ts')).toHaveClass(/\bchanged\b/);
+  await expect(page.locator('.viewed-check')).toHaveClass(/changed/);
+  await expect(page.locator('.viewed-toggle')).toHaveAttribute('title', /1 file changed since you viewed it/);
+
+  // Opening the panel again brings back what was viewed.
+  await page.goto(harness.url({ view: 'branch', viewed }));
+  await settled(page);
+  await expect(row(page, 'mod03.ts')).toHaveClass(/\bviewed\b/);
+  await expect(page.locator('.viewed-toggle')).toContainText('1/48 viewed');
+  expect(problems).toEqual([]);
+});
+
+test('every row carries what VS Code’s context menu needs', async ({ page }) => {
+  const problems = await open(page);
+  await settled(page);
+  expect(await contextOf(page, 'guide.md')).toEqual({
+    webviewSection: 'file',
+    repo: 'file:///repo',
+    path: 'docs/guide.md',
+    preventDefaultContextMenuItems: true,
+  });
+  await page.locator('.file-list').evaluate((el) => (el.scrollTop = el.scrollHeight));
+  expect(await contextOf(page, 'strings.ts')).toMatchObject({ path: 'packages/core/src/strings.ts', oldPath: 'src/util/strings.ts', hsRenamed: true });
+  expect(await contextOf(page, 'legacy.ts')).toMatchObject({ path: 'src/legacy.ts', hsDeleted: true });
+  await page.locator('.file-list').evaluate((el) => (el.scrollTop = 0));
+  const docs = folder(page, 'docs');
+  expect(JSON.parse((await docs.getAttribute('data-vscode-context'))!)).toMatchObject({ webviewSection: 'folder', path: 'docs' });
+
+  // Marking files as viewed shows up in the menu's context.
+  await hostSend(page, { type: 'menu', action: 'markViewed', path: 'docs', section: 'folder' });
+  await expect(row(page, 'guide.md')).toHaveClass(/\bviewed\b/);
+  expect(JSON.parse((await docs.getAttribute('data-vscode-context'))!)).toMatchObject({ hsViewed: true, hsSomeViewed: true });
+  expect(await contextOf(page, 'guide.md')).toMatchObject({ hsViewed: true });
+
+  // From the keyboard (the menu key or Shift+F10) the menu opens on the focused row.
+  await row(page, 'index.ts').click();
+  const opened = await page.evaluate(() => {
+    let found: string | undefined;
+    window.addEventListener('contextmenu', (e) => (found = (e.target as HTMLElement).closest<HTMLElement>('[data-vscode-context]')?.dataset.vscodeContext), { once: true });
+    document.querySelector('.file-list')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    return found;
+  });
+  expect(JSON.parse(opened!)).toMatchObject({ path: 'packages/core/src/index.ts' });
+  expect(problems).toEqual([]);
+});
+
+test('context menu commands act on the row they were chosen on', async ({ page }) => {
+  const problems = await open(page);
+  await settled(page);
+  await hostSend(page, { type: 'menu', action: 'openDiff', path: 'packages/core/src/strings.ts', section: 'file' });
+  await hostSend(page, { type: 'menu', action: 'openHistory', path: 'README.md', section: 'file' });
+  await hostSend(page, { type: 'menu', action: 'copyPermalink', path: 'README.md', section: 'file' });
+  await hostSend(page, { type: 'menu', action: 'openOnRemote', path: 'src/legacy.ts', section: 'file' });
+  await expect.poll(async () => (await sent(page)).filter((m) => m.type === 'remoteLink').length).toBe(2);
+  const msgs = await sent(page);
+  expect(msgs.find((m) => m.type === 'openDiff')).toMatchObject({ oldId: base.id, newId: tip.id, oldPath: 'src/util/strings.ts', newPath: 'packages/core/src/strings.ts' });
+  expect(msgs.find((m) => m.type === 'openFileHistory')).toMatchObject({ newPath: 'README.md' });
+  const links = msgs.filter((m) => m.type === 'remoteLink');
+  expect(links[0]).toEqual({ type: 'remoteLink', stopId: tip.id, path: 'README.md', copy: true });
+  // A deleted file is linked as it was on the old side.
+  expect(links[1]).toEqual({ type: 'remoteLink', stopId: base.id, path: 'src/legacy.ts', copy: false });
+
+  await hostSend(page, { type: 'menu', action: 'markViewed', path: 'packages', section: 'folder' });
+  await expect(page.locator('.viewed-toggle')).toContainText('/48 viewed');
+  expect(Object.keys(await debug(page, (d) => d.viewed())).every((p) => p.startsWith('packages/'))).toBe(true);
+  await hostSend(page, { type: 'menu', action: 'markAllNotViewed', path: 'README.md', section: 'file' });
+  await expect(page.locator('.viewed-toggle')).toContainText('0/48 viewed');
+  await expect.poll(() => hostViewed(page)).toEqual({});
+  expect(problems).toEqual([]);
+});
+
+test('shows the pull request, and the level it merges into', async ({ page }) => {
+  const pr: PullRequestInfo = {
+    provider: 'github',
+    number: 42,
+    title: 'Move the sources into packages/core',
+    url: 'https://github.com/acme/demo/pull/42',
+    state: 'open',
+    author: 'ada',
+    baseBranch: 'main',
+  };
+  const problems = await open(page, { pr, remote: { provider: 'github', label: 'GitHub', webUrl: 'https://github.com/acme/demo' } });
+  await settled(page);
+  const chipEl = page.locator('.pr-chip');
+  await expect(chipEl).toBeVisible();
+  await expect(chipEl).toContainText('#42');
+  await expect(chipEl).toContainText('Move the sources');
+  await expect(page.locator('.chain .level.pr-base')).toHaveText('main');
+  expect(await contextOf(page, 'guide.md')).toMatchObject({ hsPr: true, hsRemote: 'github' });
+  await chipEl.click();
+  expect((await sent(page)).find((m) => m.type === 'openUrl')).toEqual({ type: 'openUrl', url: pr.url });
+  expect(problems).toEqual([]);
+});
+
+test('without a remote or a pull request there is no chip and no remote menu', async ({ page }) => {
+  await open(page);
+  await settled(page);
+  await expect(page.locator('.pr-chip')).toBeHidden();
+  const ctx = await contextOf(page, 'guide.md');
+  expect(ctx.hsPr).toBeUndefined();
+  expect(ctx.hsRemote).toBeUndefined();
+});
+
+async function toggleRowViewed(page: Page, name: string) {
+  await row(page, name).hover();
+  await row(page, name).locator('.fl-viewed').click();
+}
+
+const hostWorking = (page: Page, p: string) => page.evaluate((x) => (window as unknown as { __host: { working(p: string): string } }).__host.working(x), p);
+
+test('the checked-out branch’s working copy can be edited, saved and staged in the diff', async ({ page }) => {
+  const problems = await open(page);
+  await settled(page);
+  await drag(page, 'new', 13);
+  await expect.poll(() => debug(page, (d) => d.ordered())).toEqual([base.id, WORKING_ID]);
+  await settled(page);
+  await row(page, 'index.ts').click();
+  await expect.poll(() => debug(page, (d) => d.editable())).toBe(true);
+  await expect(page.locator('.pane-tools [data-cmd="revertAll"]')).toBeVisible();
+  await expect(page.locator('.pane-tools [data-cmd="stageAll"]')).toBeVisible();
+
+  const file = 'packages/core/src/index.ts';
+  await page.locator('.editor.modified .view-line').first().click();
+  await page.keyboard.press('ControlOrMeta+Home');
+  await page.keyboard.press('End');
+  await page.keyboard.type(' // edited');
+  await expect.poll(() => hostWorking(page, file)).toContain('// edited');
+  // The host's echo (documentChanged, then the new content) keeps the typing.
+  await page.waitForTimeout(300);
+  expect((await debug(page, (d) => d.modified()))!.split('\n')[0]).toContain('// edited');
+  expect(await debug(page, (d) => d.modified())).toBe(await hostWorking(page, file));
+  const edits = (await sent(page)).filter((m) => m.type === 'editWorking');
+  expect(edits.every((m) => m.type === 'editWorking' && m.path === file)).toBe(true);
+
+  await page.keyboard.press('ControlOrMeta+s');
+  await expect.poll(async () => (await sent(page)).find((m) => m.type === 'saveWorking')).toEqual({ type: 'saveWorking', path: file });
+  await page.locator('.pane-tools [data-cmd="stageAll"]').click();
+  await expect.poll(async () => (await sent(page)).find((m) => m.type === 'stage')).toEqual({ type: 'stage', path: file, unstage: false });
+
+  // Between two commits nothing is editable.
+  await drag(page, 'new', 12);
+  await settled(page);
+  await expect.poll(() => debug(page, (d) => d.editable())).toBe(false);
+  await expect(page.locator('.pane-tools [data-cmd="stageAll"]')).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
+const PR: PullRequestInfo = {
+  provider: 'github',
+  number: 42,
+  title: 'Move the sources into packages/core',
+  url: 'https://github.com/acme/demo/pull/42',
+  state: 'open',
+  baseBranch: 'main',
+  headSha: tip.id,
+};
+const REMOTE = { provider: 'github' as const, label: 'GitHub', webUrl: 'https://github.com/acme/demo' };
+const comment = (body: string, author = 'ada') => ({ author, body, createdAt: '2024-01-01T10:00:00Z', url: 'https://github.com/acme/demo/pull/42#discussion_r1' });
+
+test('review comments show under their lines, the rest above the diff', async ({ page }) => {
+  const threads: ReviewThread[] = [
+    { id: 't1', path: 'docs/guide.md', side: 'new', line: 5, anchor: '  line(2);', url: 'https://github.com/acme/demo/pull/42#discussion_r1', comments: [comment('Why `line(2)` here?'), comment('Because **reasons**.', 'grace')] },
+    { id: 't2', path: 'docs/guide.md', side: 'new', line: 3, anchor: '  line(0);', resolved: true, url: 'https://github.com/acme/demo/pull/42#discussion_r2', comments: [comment('Fixed.')] },
+    { id: 't3', path: 'docs/guide.md', side: 'new', originalLine: 9, outdated: true, anchor: 'gone()', url: 'https://github.com/acme/demo/pull/42#discussion_r3', comments: [comment('This went away.')] },
+  ];
+  const problems = await open(page, { pr: PR, remote: REMOTE, threads });
+  await settled(page);
+  await expect(row(page, 'guide.md').locator('.fl-comments')).toHaveText('3');
+  await row(page, 'guide.md').click();
+  await expect.poll(() => debug(page, (d) => d.zones())).toEqual(['t1', 't2']);
+  const zone = page.locator('.hs-zone .hs-thread[data-thread="t1"]');
+  await expect(zone).toContainText('Why line(2) here?');
+  await expect(zone.locator('code')).toHaveText('line(2)');
+  await expect(zone).toContainText('1 reply');
+  // Resolved conversations start closed; their head opens them.
+  const resolved = page.locator('.hs-zone .hs-thread[data-thread="t2"]');
+  await expect(resolved).toHaveClass(/collapsed/);
+  await resolved.locator('.hs-thread-head').click();
+  await expect(resolved).not.toHaveClass(/collapsed/);
+  await expect(resolved).toContainText('Fixed.');
+  // The zone sits below the line it is on.
+  const lineBox = (await page.locator('.editor.modified .view-line', { hasText: 'line(2);' }).first().boundingBox())!;
+  const zoneBox = (await zone.boundingBox())!;
+  expect(zoneBox.y).toBeGreaterThanOrEqual(lineBox.y + lineBox.height - 1);
+  expect(zoneBox.y).toBeLessThan(lineBox.y + lineBox.height + 30);
+
+  // The outdated one is listed above the diff.
+  await expect(page.locator('.pane-comments')).toContainText('1 comment not on these lines');
+  await page.locator('.pane-comments-head').click();
+  await expect(page.locator('.pane-comments-list')).toContainText('This went away.');
+  await expect(page.locator('.pane-comments-list')).toContainText('line 9 of an older version');
+
+  await zone.locator('[data-cmd="openUrl"]').click();
+  expect((await sent(page)).find((m) => m.type === 'openUrl')).toEqual({ type: 'openUrl', url: threads[0].url });
+
+  // M hides them, and shows them again.
+  await page.locator('.pane-name').click();
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press('m');
+  await expect.poll(() => debug(page, (d) => d.zones())).toEqual([]);
+  await expect(page.locator('.pane-comments')).toBeHidden();
+  await page.locator('.comments-toggle').click();
+  await expect.poll(() => debug(page, (d) => d.zones())).toEqual(['t1', 't2']);
+  expect(problems).toEqual([]);
+});
+
+test('files marked as viewed sync with GitHub’s Viewed checkboxes both ways', async ({ page }) => {
+  const problems = await open(page, { pr: PR, remote: REMOTE });
+  await settled(page);
+  const guide = 'docs/guide.md';
+  const index = 'packages/core/src/index.ts';
+  // What each version looks like here, to stand in for the blobs at the pull request's head.
+  await toggleRowViewed(page, 'guide.md');
+  await toggleRowViewed(page, 'index.ts');
+  const fp = await debug(page, (d) => d.viewed());
+  await toggleRowViewed(page, 'guide.md');
+  expect(Object.keys(await debug(page, (d) => d.viewed()))).toEqual([index]);
+
+  await hostSend(page, {
+    type: 'remoteViewed',
+    state: { files: { [guide]: 'viewed', [index]: 'unviewed', 'README.md': 'unviewed' }, headBlobs: { [guide]: fp[guide], [index]: fp[index], 'README.md': 'x' }, synced: {} },
+  });
+  // Viewed on GitHub: viewed here. Viewed only here: sent to GitHub.
+  await expect(row(page, 'guide.md')).toHaveClass(/\bviewed\b/);
+  await expect.poll(async () => (await sent(page)).filter((m) => m.type === 'syncViewed')).toEqual([
+    { type: 'syncViewed', mark: [index], unmark: [], seen: { [guide]: true, 'README.md': false } },
+  ]);
+  await expect(page.locator('.viewed-toggle')).toHaveAttribute('title', /Synced with the Viewed checkboxes of #42 on GitHub/);
+
+  // Unchecking here unchecks it on GitHub.
+  await toggleRowViewed(page, 'guide.md');
+  await expect.poll(async () => (await sent(page)).filter((m) => m.type === 'syncViewed').length).toBe(2);
+  expect((await sent(page)).filter((m) => m.type === 'syncViewed')[1]).toEqual({ type: 'syncViewed', mark: [], unmark: [guide], seen: {} });
+  expect(problems).toEqual([]);
 });

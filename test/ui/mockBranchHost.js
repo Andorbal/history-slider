@@ -7,6 +7,33 @@
   const sent = [];
   let state;
   let current = fx.init;
+  // What the extension would keep in workspaceState: files marked as viewed, by branch.
+  const viewedByBranch = {};
+  if (scenario.viewed) viewedByBranch[fx.init.branch.ref] = scenario.viewed;
+  /** The init payload as the extension sends it, with the branch's viewed files, its remote and, after it, its pull request. */
+  function sendInit(payload, delay) {
+    const full = { ...payload, viewed: viewedByBranch[payload.branch.ref], remote: scenario.remote };
+    reply({ type: 'init', payload: full }, delay);
+    if (scenario.pr && !payload.error) {
+      reply({ type: 'pullRequest', pr: scenario.pr }, delay + 20);
+      if (scenario.threads) reply({ type: 'reviewThreads', threads: scenario.threads }, delay + 25);
+      if (scenario.remoteViewed) reply({ type: 'remoteViewed', state: JSON.parse(JSON.stringify(scenario.remoteViewed)) }, delay + 30);
+    }
+  }
+  // The working copies as VS Code's documents have them after edits from the panel, by path.
+  const working = {};
+  let editSeq = 0;
+
+  /** Applies edits by 1-based line and column, the way the extension applies them to the document. */
+  function applyEdits(text, edits) {
+    for (const e of edits) {
+      const starts = [0];
+      for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+      const at = (line, col) => starts[line - 1] + col - 1;
+      text = text.slice(0, at(e.startLine, e.startColumn)) + e.text + text.slice(at(e.endLine, e.endColumn));
+    }
+    return text;
+  }
   const reply = (msg, delay = 0) => setTimeout(() => window.postMessage(msg, '*'), delay);
 
   /** Files after the events up to and including stop `k` of `fx.order`, each with a stable identity. */
@@ -115,6 +142,8 @@
     fixture: fx,
     send: (msg) => reply(msg),
     state: () => state,
+    viewed: (ref) => viewedByBranch[ref || fx.init.branch.ref],
+    working: (path) => (path in working ? working[path] : content('::working', path).text),
   };
 
   window.acquireVsCodeApi = () => ({
@@ -124,22 +153,33 @@
         case 'ready':
         case 'refresh':
           reply({ type: 'loading', message: 'Loading branch history…' });
-          reply({ type: 'init', payload: scenario.error ? { ...current, error: scenario.error } : current }, 30);
+          sendInit(scenario.error ? { ...current, error: scenario.error } : current, 30);
           break;
         case 'setLevel':
           current = levelPayload(m.level, m.selection);
           reply({ type: 'loading', message: 'Loading branch history…' });
-          reply({ type: 'init', payload: current }, 40);
+          sendInit(current, 40);
           break;
         case 'pickBranch':
           current = fx.other;
-          reply({ type: 'init', payload: current }, 40);
+          sendInit(current, 40);
           break;
         case 'getDiff':
           reply({ type: 'diff', result: { requestId: m.requestId, oldId: m.oldId, newId: m.newId, files: diff(m.oldId, m.newId) } }, scenario.diffDelay ?? 10);
           break;
-        case 'getContent':
-          reply({ type: 'content', result: { requestId: m.requestId, stopId: m.stopId, path: m.path, ...content(m.stopId, m.path) } }, 5);
+        case 'getContent': {
+          const isWorking = m.stopId === '::working';
+          const result = isWorking && m.path in working ? { text: working[m.path] } : content(m.stopId, m.path);
+          reply({ type: 'content', result: { requestId: m.requestId, stopId: m.stopId, path: m.path, ...result, editSeq: isWorking ? editSeq : undefined } }, 5);
+          break;
+        }
+        case 'editWorking':
+          working[m.path] = applyEdits(m.path in working ? working[m.path] : content('::working', m.path).text, m.edits);
+          editSeq = m.seq;
+          reply({ type: 'documentChanged', path: m.path }, 40);
+          break;
+        case 'saveViewed':
+          viewedByBranch[m.branch] = m.viewed;
           break;
         case 'track':
           reply({ type: 'track', path: m.path, touches: track(m.path) }, 5);

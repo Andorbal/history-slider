@@ -25,7 +25,7 @@ export function runGit(
   git: string,
   args: string[],
   cwd: string,
-  input?: string,
+  input?: string | Uint8Array,
   env?: Record<string, string>,
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -60,7 +60,7 @@ export function runGit(
   });
 }
 
-export async function runGitText(git: string, args: string[], cwd: string, input?: string, env?: Record<string, string>): Promise<string> {
+export async function runGitText(git: string, args: string[], cwd: string, input?: string | Uint8Array, env?: Record<string, string>): Promise<string> {
   return (await runGit(git, args, cwd, input, env)).toString('utf8');
 }
 

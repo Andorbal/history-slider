@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+- **Review a branch** in the Branch History Slider:
+  - **Mark files as viewed**, like on a GitHub pull request: with the circle at the end of each row, the **Viewed** box above the file's diff, `V` (which then opens the next file), or the right-click menu, for single files or whole folders. Viewed files are dimmed, a bar above the list shows your progress, and clicking it (or `Shift+V`) hides them.
+  - A file that changes again after you viewed it is marked as changed and comes back, since History Slider remembers which version of each file you viewed. What you've viewed is remembered for each branch in the workspace.
+  - **Review comments in the diff.** The pull request's or merge request's review comments show under the lines they were left on, with their replies and whether they're resolved or outdated. GitHub comments follow their line when later commits move it; the rest are listed above the diff. Files with comments show a count in the list. `M` hides them, and `historySlider.showReviewComments` turns them off.
+  - **Viewed files sync with GitHub's Viewed boxes** when you're signed in and the pull request is open, both ways. `historySlider.syncViewedWithGitHub` turns this off.
+  - **The branch's pull request (GitHub) or merge request (GitLab)** shows in the title, linked to the browser, and the branch it merges into is marked. Public repositories need no sign-in; for private ones, run **History Slider: Sign In to GitHub for Pull Requests** or **History Slider: Set GitLab Access Token**. Self-hosted GitLab and GitHub Enterprise Server hosts can be added in settings, and `historySlider.lookUpPullRequests` turns the lookup off.
+- **Right-click a file or folder in the branch view's list** for VS Code's own context menu: **Open Changes**, **Open File**, **Open in History Slider**, **Copy Path**, **Copy Relative Path**, **Copy Relative Path Before Rename**, **Reveal in Explorer View**, **Reveal in File Explorer** / **Finder** / **Open Containing Folder**, **Mark as Viewed** / **Not Viewed**, and on GitHub or GitLab, **Open in Pull Request**, **Open on GitHub** / **GitLab** and **Copy Permalink**. The menu key and Shift+F10 open it on the focused row.
+- **Edit the working copy in a file's History Slider.** When the new side is the working copy, type into it, revert any change (or the selected lines) to the old side with the arrow beside it, or revert everything with the toolbar button. Edits go to the file in VS Code like any other edit: unsaved until you save (Ctrl+S / ⌘S works in the diff), and undoable. `historySlider.editWorkingCopy` turns it off.
+- **Stage and unstage changes from the diff**, in a file's History Slider and the branch view: hover a change and click + (or − with the new side on **Staged**), select lines and stage just those (right-click menu, Ctrl+K Ctrl+Alt+S, or Ctrl+K Ctrl+N to unstage), or stage the whole file from the toolbar.
+- **Edit the working copy in the branch view** too, on the checked-out branch, with the same revert, stage and save controls. Unsaved edits in an editor now show up in the branch view's diff as you type.
+- Fixed a diff failing with "no diff result available" when switching files quickly in the branch view.
+- Fixed closing a file's History Slider for another branch leaving it registered, so opening the same file's history again could reveal the closed panel's slot instead of opening a new one.
+
 ## 0.4.0
 
 - **Branch History Slider**: a slider over a whole branch, from where it was branched to its newest commit (and the working copy), showing every file that changed between the two handles. Run **History Slider: Show Branch History Slider**, use the branch button in the Source Control view, or press `Ctrl+Alt+Shift+H` (`⌃⇧⌘H` on macOS).

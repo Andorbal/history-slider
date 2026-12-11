@@ -90,6 +90,13 @@ export interface InitPayload {
   rev?: string;
   /** What to call `rev`, e.g. the branch name. */
   revLabel?: string;
+  /**
+   * The working copy can be edited in the diff: its side is writable, with
+   * Monaco's revert buttons, and edits go to the file's document in VS Code.
+   */
+  editable?: boolean;
+  /** The file is in a repository whose index this panel can stage to (see `stage`). */
+  canStage?: boolean;
 }
 
 export interface ContentResult {
@@ -101,6 +108,23 @@ export interface ContentResult {
   /** The file does not exist at this revision. */
   missing?: boolean;
   error?: string;
+  /** Working copy: the last edit from the panel (see `editWorking`) that this text includes. */
+  editSeq?: number;
+}
+
+/** 1-based, inclusive lines of a diff's new side. */
+export interface LineRange {
+  start: number;
+  end: number;
+}
+
+/** One replacement in the working copy, by 1-based line and column as Monaco reports it. */
+export interface TextEdit {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+  text: string;
 }
 
 export type HostMessage =
@@ -123,7 +147,16 @@ export type WebviewMessage =
   | { type: 'copy'; text: string; label?: string }
   | { type: 'setOption'; key: keyof DiffOptions; value: boolean }
   | { type: 'reloadWindow' }
-  | { type: 'selectionChanged'; selection: [string, string] };
+  | { type: 'selectionChanged'; selection: [string, string] }
+  /** Edits made to the working copy in the diff, numbered so stale content can be told apart. */
+  | { type: 'editWorking'; seq: number; edits: TextEdit[] }
+  | { type: 'saveWorking' }
+  /**
+   * Stage the working copy's changes (the new side is the working copy), or
+   * unstage staged ones (the new side is the staged version): those on
+   * `ranges` of the new side, or all of them.
+   */
+  | { type: 'stage'; unstage?: boolean; ranges?: LineRange[] };
 
 /** What the webview persists with `setState`, used to restore panels after a reload. */
 export interface PanelState {

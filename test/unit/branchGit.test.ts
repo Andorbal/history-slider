@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   WorkingIndex,
+  blobsAt,
   commitStop,
   defaultRefs,
   fileTrack,
@@ -242,6 +243,23 @@ describe('repoDiff', () => {
     expect(await workingStatus(GIT, r.root)).toMatchObject({ staged: true, dirty: true });
   });
 
+  it('names the blob on the new side, the same for a working copy as once it is committed', async () => {
+    const { r, base, tip, working } = setup();
+    const committed = byPath(await repoDiff(GIT, r.root, { kind: 'commit', sha: base }, { kind: 'commit', sha: tip }, working));
+    expect(committed['modified.txt'].newOid).toBe(r.git('rev-parse', `${tip}:modified.txt`).trim());
+    expect(committed['gone.txt'].newOid).toBeUndefined();
+
+    r.write('modified.txt', 'rewritten\n');
+    r.write('untracked.txt', 'hello\n');
+    const work = byPath(await repoDiff(GIT, r.root, { kind: 'commit', sha: tip }, { kind: 'working' }, working));
+    const before = { modified: work['modified.txt'].newOid, untracked: work['untracked.txt'].newOid };
+    expect(before.modified).toMatch(/^[0-9a-f]{40}$/);
+    expect(before.untracked).toMatch(/^[0-9a-f]{40}$/);
+    const next = r.commit('working copy');
+    expect(r.git('rev-parse', `${next}:modified.txt`).trim()).toBe(before.modified);
+    expect(r.git('rev-parse', `${next}:untracked.txt`).trim()).toBe(before.untracked);
+  });
+
   it('reports nothing for the same point on both sides', async () => {
     const { r, tip, working } = setup();
     expect(await repoDiff(GIT, r.root, { kind: 'commit', sha: tip }, { kind: 'commit', sha: tip }, working)).toEqual([]);
@@ -269,5 +287,23 @@ describe('fileTrack', () => {
       { id: rename, status: 'R', oldPath: 'a.txt', path: 'b.txt' },
       { id: tip, status: 'M', path: 'b.txt' },
     ]);
+  });
+});
+
+describe('blobsAt', () => {
+  it("gives each file's blob at a commit, deleted ones and all, and nothing for a commit that isn't here", async () => {
+    const repo = new TestRepo();
+    try {
+      repo.write('a.txt', 'a\n');
+      repo.write('dir/b c.txt', 'b\n');
+      const sha = repo.commit('one');
+      const blobs = await blobsAt('git', repo.root, sha, ['a.txt', 'dir/b c.txt', 'gone.txt']);
+      expect(blobs['a.txt']).toBe(repo.git('rev-parse', `${sha}:a.txt`).trim());
+      expect(blobs['dir/b c.txt']).toBe(repo.git('rev-parse', `${sha}:dir/b c.txt`).trim());
+      expect(blobs['gone.txt']).toBe('deleted');
+      expect(await blobsAt('git', repo.root, 'f'.repeat(40), ['a.txt'])).toEqual({});
+    } finally {
+      repo.dispose();
+    }
   });
 });

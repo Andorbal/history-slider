@@ -7,6 +7,28 @@
   let state;
   const reply = (msg, delay = 0) => setTimeout(() => window.postMessage(msg, '*'), delay);
   const pages = fx.pages.slice();
+  let editSeq = 0;
+  let dirty = (fx.init.stops.find((x) => x.id === '::working') || {}).dirty;
+  let changedTimer;
+
+  /** Applies edits by 1-based line and column, the way the extension applies them to the document. */
+  function applyEdits(text, edits) {
+    for (const e of edits) {
+      const starts = [0];
+      for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+      const at = (line, col) => starts[line - 1] + col - 1;
+      text = text.slice(0, at(e.startLine, e.startColumn)) + e.text + text.slice(at(e.endLine, e.endColumn));
+    }
+    return text;
+  }
+
+  function workingChanged() {
+    clearTimeout(changedTimer);
+    changedTimer = setTimeout(() => {
+      const stop = fx.init.stops.find((x) => x.id === '::working');
+      reply({ type: 'workingCopyChanged', stop: { ...stop, dirty } });
+    }, 60);
+  }
 
   window.__sent = sent;
   window.__host = {
@@ -15,6 +37,7 @@
     setContent(id, text) {
       fx.contents[id] = text;
     },
+    content: (id) => fx.contents[id],
     state: () => state,
   };
 
@@ -38,10 +61,20 @@
               ? { requestId: m.requestId, stopId: m.stopId, binary: true }
               : text === undefined
                 ? { requestId: m.requestId, stopId: m.stopId, error: 'unknown revision' }
-                : { requestId: m.requestId, stopId: m.stopId, text };
+                : { requestId: m.requestId, stopId: m.stopId, text, editSeq: m.stopId === '::working' ? editSeq : undefined };
           reply({ type: 'content', result }, scenario.contentDelay ?? 5);
           break;
         }
+        case 'editWorking':
+          fx.contents['::working'] = applyEdits(fx.contents['::working'], m.edits);
+          editSeq = m.seq;
+          dirty = true;
+          workingChanged();
+          break;
+        case 'saveWorking':
+          dirty = false;
+          workingChanged();
+          break;
         case 'loadMore': {
           if (m.all) {
             const all = pages.splice(0).reverse().flatMap((p) => p.stops);

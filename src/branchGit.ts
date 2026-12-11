@@ -407,6 +407,7 @@ export function toFileChanges(raws: RawEntry[], nums: NumEntry[], wsNums: NumEnt
     }
     if (untracked?.has(raw.dstPath) && raw.status !== 'D') file.untracked = true;
     if (submodule) file.submodule = true;
+    if (raw.status !== 'D' && !ZERO_OID.test(raw.dstOid)) file.newOid = raw.dstOid;
     files.push(file);
   }
   return files;
@@ -509,7 +510,52 @@ export async function repoDiff(git: string, root: string, oldSide: DiffSide, new
   ]);
   const { raws, nums } = parseRawNumstat(full);
   const wsNums = ws === undefined ? undefined : parseRawNumstat(ws).nums;
-  return toFileChanges(raws, nums, wsNums, untracked);
+  const files = toFileChanges(raws, nums, wsNums, untracked);
+  if (newSide.kind === 'working') await hashWorkingFiles(git, root, files);
+  return files;
+}
+
+/**
+ * Fills in `newOid` for files in the working tree: the blob `git add` would
+ * store, so a file marked as viewed stays viewed once it is committed as it is.
+ */
+export async function hashWorkingFiles(git: string, root: string, files: FileChange[]): Promise<void> {
+  const todo = files.filter((f) => f.status !== 'D' && !f.submodule && !f.newOid && !/[\r\n]/.test(f.path));
+  if (!todo.length) return;
+  try {
+    const out = await runGitText(git, ['hash-object', '--stdin-paths'], root, todo.map((f) => f.path).join('\n') + '\n');
+    const oids = out.split('\n');
+    todo.forEach((f, i) => {
+      const oid = oids[i]?.trim();
+      if (oid && /^[0-9a-f]{40,64}$/.test(oid)) f.newOid = oid;
+    });
+  } catch {
+    // Only used to remember what was viewed; without it, viewed files are matched by their line counts.
+  }
+}
+
+/**
+ * Each file's blob at a commit ('deleted' for files not in it), to tell
+ * whether a version viewed here is the one a pull request has. Empty when the
+ * commit isn't in the repository (not fetched).
+ */
+export async function blobsAt(git: string, root: string, sha: string, files: readonly string[]): Promise<Record<string, string>> {
+  try {
+    await runGit(git, ['cat-file', '-e', `${sha}^{commit}`], root);
+  } catch {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const f of files) out[f] = 'deleted';
+  for (let i = 0; i < files.length; i += 200) {
+    const chunk = files.slice(i, i + 200);
+    const text = await runGitText(git, ['ls-tree', '-r', '-z', '--full-tree', sha, '--', ...chunk], root, undefined, { GIT_LITERAL_PATHSPECS: '1' });
+    for (const entry of text.split('\0')) {
+      const m = /^\d+ \w+ ([0-9a-f]+)\t(.*)$/s.exec(entry);
+      if (m && m[2] in out) out[m[2]] = m[1];
+    }
+  }
+  return out;
 }
 
 export interface WorkingStatus {

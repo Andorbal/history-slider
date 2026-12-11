@@ -122,6 +122,8 @@ code {
 
 .toolbar button,
 .nav button,
+.edit-tools button,
+.stage-tools button,
 .help-head button {
   display: inline-flex;
   align-items: center;
@@ -137,7 +139,9 @@ code {
 }
 
 .toolbar button:hover,
-.nav button:hover,
+.nav button:hover:not(:disabled),
+.edit-tools button:hover:not(:disabled),
+.stage-tools button:hover:not(:disabled),
 .help-head button:hover {
   background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
 }
@@ -642,9 +646,35 @@ button:focus-visible,
   font-variant-numeric: tabular-nums;
 }
 
-.nav {
+.nav,
+.edit-tools,
+.stage-tools {
   display: flex;
   flex: none;
+}
+
+.edit-tools[hidden],
+.stage-tools[hidden],
+.stage-tools button[hidden] {
+  display: none;
+}
+
+.edit-tools,
+.stage-tools {
+  padding-right: 4px;
+  margin-right: 2px;
+  border-right: 1px solid var(--hs-border);
+}
+
+.edit-tools button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.side-edit {
+  margin-left: 4px;
+  color: var(--hs-muted);
+  font-size: 12px !important;
 }
 
 /* ---------- diff ---------- */
@@ -1617,4 +1647,376 @@ button.link:hover {
 
 .fl-actions button:hover {
   background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+/* ---------- reviewing: files marked as viewed ---------- */
+
+.fl-viewed {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--hs-muted);
+  cursor: pointer;
+  visibility: hidden;
+}
+
+.fl-viewed:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+  color: var(--vscode-foreground);
+}
+
+.fl-row:hover .fl-viewed,
+.file-list:focus .fl-row.focused .fl-viewed,
+.fl-row.viewed .fl-viewed,
+.fl-row.changed .fl-viewed {
+  visibility: visible;
+}
+
+.fl-row.viewed .fl-viewed {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.fl-row.changed .fl-viewed {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.fl-row.viewed > :is(.fl-name, .fl-badge, .fl-dir, .fl-from, .fl-tag, .fl-stats, .fl-count, .fl-icon) {
+  opacity: 0.5;
+}
+
+.fl-dir-viewed {
+  flex: none;
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+  font-size: 12px !important;
+}
+
+.viewed-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--hs-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.viewed-toggle:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.viewed-toggle.on {
+  background: var(--vscode-inputOption-activeBackground, rgba(0, 127, 212, 0.4));
+  border-color: var(--vscode-inputOption-activeBorder, transparent);
+  color: var(--vscode-inputOption-activeForeground, inherit);
+}
+
+.viewed-toggle .viewed-bar {
+  position: relative;
+  width: 36px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--hs-muted) 30%, transparent);
+}
+
+.viewed-toggle .viewed-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.viewed-toggle[hidden] {
+  display: none;
+}
+
+.pane-tools .viewed-check {
+  width: auto;
+  gap: 4px;
+  padding: 0 6px 0 4px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.pane-tools .viewed-check.on {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.pane-tools .viewed-check.changed {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+/* ---------- pull requests and merge requests ---------- */
+
+.pr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 320px;
+  height: 20px;
+  margin-left: 6px;
+  padding: 0 8px 0 6px;
+  border: 1px solid color-mix(in srgb, var(--pr) 50%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--pr) 14%, transparent);
+  color: var(--vscode-foreground);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  --pr: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.pr-chip[hidden] {
+  display: none;
+}
+
+.pr-chip:hover {
+  background: color-mix(in srgb, var(--pr) 26%, transparent);
+}
+
+.pr-chip.state-draft,
+.pr-chip.state-closed {
+  --pr: var(--hs-muted);
+}
+
+.pr-chip.state-merged {
+  --pr: var(--vscode-charts-purple, #b180d7);
+}
+
+.pr-chip > .hsi {
+  color: var(--pr);
+  font-size: 13px;
+}
+
+.pr-number {
+  font-weight: 600;
+}
+
+.pr-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--hs-muted);
+}
+
+.chain .level .chain-pr {
+  margin-right: 3px;
+  font-size: 11px;
+  vertical-align: -1px;
+}
+
+/* ---------- review comments ---------- */
+
+.pane-tools .comments-toggle {
+  width: auto;
+  gap: 3px;
+  padding: 0 5px 0 4px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--hs-muted);
+}
+
+.pane-tools .comments-toggle.on {
+  color: var(--vscode-foreground);
+}
+
+.pane-tools .side-edit {
+  margin: 0 2px;
+}
+
+.fl-comments {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  font-size: 11px;
+  color: var(--vscode-foreground);
+}
+
+.fl-comments .hsi {
+  font-size: 12px !important;
+}
+
+.fl-comments.resolved {
+  color: var(--hs-muted);
+}
+
+
+/* A conversation between the lines of the diff (a Monaco view zone), or in the list above it. */
+.hs-zone {
+  z-index: 1;
+}
+
+.hs-zone-content {
+  box-sizing: border-box;
+  max-width: 760px;
+  padding: 4px 12px 4px 8px;
+}
+
+.hs-thread {
+  border: 1px solid var(--hs-border);
+  border-left: 3px solid var(--vscode-editorInfo-foreground, var(--hs-accent));
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  font-family: var(--vscode-font-family, system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: normal;
+  cursor: default;
+  user-select: text;
+}
+
+.hs-thread.resolved {
+  border-left-color: var(--hs-muted);
+}
+
+.hs-thread-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 1px 4px 1px 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.hs-thread-head:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.1));
+}
+
+.hs-thread-head .muted {
+  color: var(--hs-muted);
+}
+
+.hs-thread .hs-open {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-textLink-foreground, var(--hs-accent));
+  cursor: pointer;
+}
+
+.hs-tag {
+  padding: 0 5px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--hs-muted) 22%, transparent);
+  color: var(--hs-muted);
+  font-size: 11px;
+}
+
+.hs-tag.resolved {
+  background: color-mix(in srgb, var(--vscode-gitDecoration-addedResourceForeground, #81b88b) 22%, transparent);
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.hs-where {
+  color: var(--hs-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hs-thread.collapsed .hs-thread-body {
+  display: none;
+}
+
+.hs-comment {
+  padding: 4px 8px 6px 22px;
+  border-top: 1px solid color-mix(in srgb, var(--hs-border) 60%, transparent);
+}
+
+.hs-comment-meta {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.hs-comment-meta .muted {
+  color: var(--hs-muted);
+}
+
+.hs-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.hs-text code,
+.hs-code {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.95em;
+  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.15));
+  border-radius: 3px;
+}
+
+.hs-text code {
+  padding: 0 3px;
+}
+
+.hs-code {
+  margin: 4px 0;
+  padding: 4px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.hs-code-label {
+  margin-top: 4px;
+  color: var(--hs-muted);
+  font-size: 11px;
+}
+
+.pane-comments {
+  flex: none;
+  max-height: 40%;
+  overflow: auto;
+  border-bottom: 1px solid var(--hs-border);
+}
+
+.pane-comments[hidden] {
+  display: none;
+}
+
+.pane-comments-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--hs-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pane-comments-head:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.1));
+}
+
+.pane-comments-list .hs-zone-content {
+  max-width: none;
+  padding: 2px 8px 4px;
 }
