@@ -6,7 +6,7 @@
  */
 import { createHash } from 'crypto';
 import { runGitText } from './git';
-import type { PullRequestInfo } from './shared/branchProtocol';
+import type { PullRequestInfo, RemoteViewed, ReviewComment, ReviewThread } from './shared/branchProtocol';
 
 export type Provider = 'github' | 'gitlab';
 
@@ -142,7 +142,7 @@ export async function remoteUrl(git: string, root: string, remote: string): Prom
 
 // ---- pull requests and merge requests ----
 
-export type Fetch = (url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => Promise<{
+export type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<{
   ok: boolean;
   status: number;
   json(): Promise<unknown>;
@@ -164,11 +164,40 @@ export class RemoteApiError extends Error {
   }
 }
 
-async function getJson(url: string, headers: Record<string, string>, o: LookupOptions): Promise<unknown> {
+async function getJson(url: string, headers: Record<string, string>, o: LookupOptions, post?: unknown): Promise<unknown> {
   const doFetch = o.fetch ?? (globalThis.fetch as unknown as Fetch);
-  const res = await doFetch(url, { headers, signal: AbortSignal.timeout(o.timeoutMs ?? 8000) });
+  const init = post === undefined ? {} : { method: 'POST', body: JSON.stringify(post), headers: { ...headers, 'Content-Type': 'application/json' } };
+  const res = await doFetch(url, { headers, ...init, signal: AbortSignal.timeout(o.timeoutMs ?? 8000) });
   if (!res.ok) throw new RemoteApiError(`${new URL(url).host} answered ${res.status}`, res.status);
   return res.json();
+}
+
+function githubHeaders(token: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'history-slider-vscode',
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+function gitlabHeaders(token: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (token) headers['PRIVATE-TOKEN'] = token;
+  return headers;
+}
+
+/** Pages of a REST list, up to `maxPages` of 100. */
+async function getPages<T>(url: string, headers: Record<string, string>, o: LookupOptions, maxPages = 10): Promise<T[]> {
+  const out: T[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const items = (await getJson(`${url}${url.includes('?') ? '&' : '?'}per_page=100&page=${page}`, headers, o)) as T[];
+    if (!Array.isArray(items)) break;
+    out.push(...items);
+    if (items.length < 100) break;
+  }
+  return out;
 }
 
 interface GitHubPull {
@@ -181,6 +210,7 @@ interface GitHubPull {
   user?: { login?: string };
   base: { ref: string };
   head: { sha: string };
+  node_id?: string;
 }
 
 interface GitLabMergeRequest {
@@ -208,12 +238,7 @@ function pick<T>(items: T[], isOpen: (t: T) => boolean): T | undefined {
 export async function findPullRequest(repo: RemoteRepo, branch: string, headOwner: string | undefined, o: LookupOptions = {}): Promise<PullRequestInfo | undefined> {
   if (repo.provider === 'github') {
     const owner = headOwner ?? repo.path.split('/')[0];
-    const headers: Record<string, string> = {
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'history-slider-vscode',
-    };
-    if (o.token) headers.Authorization = `Bearer ${o.token}`;
+    const headers = githubHeaders(o.token);
     const url = `${repo.apiUrl}/repos/${repo.path}/pulls?state=all&per_page=10&head=${encodeURIComponent(`${owner}:${branch}`)}`;
     const pulls = (await getJson(url, headers, o)) as GitHubPull[];
     if (!Array.isArray(pulls)) return undefined;
@@ -228,10 +253,10 @@ export async function findPullRequest(repo: RemoteRepo, branch: string, headOwne
       author: p.user?.login,
       baseBranch: p.base.ref,
       headSha: p.head.sha,
+      nodeId: p.node_id,
     };
   }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (o.token) headers['PRIVATE-TOKEN'] = o.token;
+  const headers = gitlabHeaders(o.token);
   const url = `${repo.apiUrl}/projects/${encodeURIComponent(repo.path)}/merge_requests?state=all&order_by=updated_at&per_page=10&source_branch=${encodeURIComponent(branch)}`;
   const mrs = (await getJson(url, headers, o)) as GitLabMergeRequest[];
   if (!Array.isArray(mrs)) return undefined;
@@ -247,4 +272,185 @@ export async function findPullRequest(repo: RemoteRepo, branch: string, headOwne
     baseBranch: m.target_branch,
     headSha: m.sha,
   };
+}
+
+// ---- review comments ----
+
+interface GitHubReviewComment {
+  id: number;
+  in_reply_to_id?: number;
+  path: string;
+  line?: number | null;
+  original_line?: number | null;
+  start_line?: number | null;
+  side?: 'LEFT' | 'RIGHT';
+  subject_type?: 'line' | 'file';
+  diff_hunk?: string;
+  body?: string;
+  user?: { login?: string } | null;
+  created_at: string;
+  html_url: string;
+}
+
+interface GitLabNote {
+  id: number;
+  body?: string;
+  author?: { username?: string };
+  created_at: string;
+  system?: boolean;
+  resolvable?: boolean;
+  resolved?: boolean;
+  position?: {
+    position_type?: string;
+    new_path?: string | null;
+    old_path?: string | null;
+    new_line?: number | null;
+    old_line?: number | null;
+    head_sha?: string;
+    line_range?: { start?: { new_line?: number | null; old_line?: number | null } } | null;
+  };
+}
+
+interface GitLabDiscussion {
+  id: string;
+  notes: GitLabNote[];
+}
+
+/** The line a GitHub comment is on, from the end of its diff hunk (without the +, - or space in front). */
+export function hunkAnchor(hunk: string | undefined): string | undefined {
+  const last = hunk?.replace(/\r?\n$/, '').split('\n').pop();
+  return last && /^[ +-]/.test(last) ? last.slice(1).replace(/\r$/, '') : undefined;
+}
+
+/**
+ * The review comments of a pull request (GitHub) or merge request (GitLab),
+ * as threads: a comment on a line and its replies. With a token, GitHub's also
+ * say which are resolved.
+ */
+export async function fetchReviewThreads(repo: RemoteRepo, pr: PullRequestInfo, o: LookupOptions = {}): Promise<ReviewThread[]> {
+  if (repo.provider === 'gitlab') {
+    const url = `${repo.apiUrl}/projects/${encodeURIComponent(repo.path)}/merge_requests/${pr.number}/discussions`;
+    const discussions = await getPages<GitLabDiscussion>(url, gitlabHeaders(o.token), o);
+    return discussions.flatMap((d) => gitlabThread(d, pr) ?? []);
+  }
+  const url = `${repo.apiUrl}/repos/${repo.path}/pulls/${pr.number}/comments`;
+  const comments = await getPages<GitHubReviewComment>(url, githubHeaders(o.token), o);
+  const resolved = o.token ? await githubResolved(repo, pr.number, o).catch(() => undefined) : undefined;
+  const roots = comments.filter((c) => !c.in_reply_to_id);
+  const replies = new Map<number, GitHubReviewComment[]>();
+  for (const c of comments) if (c.in_reply_to_id) replies.set(c.in_reply_to_id, [...(replies.get(c.in_reply_to_id) ?? []), c]);
+  const toComment = (c: GitHubReviewComment): ReviewComment => ({ author: c.user?.login ?? 'ghost', body: c.body ?? '', createdAt: c.created_at, url: c.html_url });
+  return roots.map((c) => {
+    const onFile = c.subject_type === 'file';
+    const thread = [c, ...(replies.get(c.id) ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at));
+    return {
+      id: `github:${c.id}`,
+      path: c.path,
+      side: c.side === 'LEFT' ? 'old' : 'new',
+      line: c.line ?? undefined,
+      originalLine: c.original_line ?? undefined,
+      startLine: c.start_line ?? undefined,
+      anchor: onFile ? undefined : hunkAnchor(c.diff_hunk),
+      onFile: onFile || undefined,
+      outdated: !onFile && c.line == null ? true : undefined,
+      resolved: resolved?.has(c.id) || undefined,
+      url: c.html_url,
+      comments: thread.map(toComment),
+    };
+  });
+}
+
+function gitlabThread(d: GitLabDiscussion, pr: PullRequestInfo): ReviewThread | undefined {
+  const notes = d.notes.filter((n) => !n.system);
+  const first = notes[0];
+  const pos = first?.position;
+  if (!first || !pos || (pos.position_type && pos.position_type !== 'text')) return undefined;
+  const isNew = pos.new_line != null;
+  const line = (isNew ? pos.new_line : pos.old_line) ?? undefined;
+  const start = pos.line_range?.start;
+  const startLine = (isNew ? start?.new_line : start?.old_line) ?? undefined;
+  const resolvable = notes.filter((n) => n.resolvable);
+  return {
+    id: `gitlab:${d.id}`,
+    path: (isNew ? pos.new_path : pos.old_path) ?? pos.new_path ?? pos.old_path ?? '',
+    side: isNew ? 'new' : 'old',
+    line,
+    originalLine: line,
+    startLine: startLine !== line ? startLine : undefined,
+    outdated: pos.head_sha && pr.headSha && pos.head_sha !== pr.headSha ? true : undefined,
+    resolved: resolvable.length && resolvable.every((n) => n.resolved) ? true : undefined,
+    url: `${pr.url}#note_${first.id}`,
+    comments: notes.map((n) => ({ author: n.author?.username ?? 'ghost', body: n.body ?? '', createdAt: n.created_at, url: `${pr.url}#note_${n.id}` })),
+  };
+}
+
+// ---- GitHub's GraphQL API: resolved threads and viewed files ----
+
+function graphqlUrl(repo: RemoteRepo): string {
+  return repo.apiUrl === 'https://api.github.com' ? 'https://api.github.com/graphql' : repo.apiUrl.replace(/\/v3$/, '/graphql');
+}
+
+async function graphql<T>(repo: RemoteRepo, query: string, variables: Record<string, unknown>, o: LookupOptions): Promise<T> {
+  if (!o.token) throw new RemoteApiError('GitHub needs a sign-in for this', 401);
+  const res = (await getJson(graphqlUrl(repo), githubHeaders(o.token), o, { query, variables })) as { data?: T; errors?: { message?: string }[] };
+  if (res.errors?.length || !res.data) throw new RemoteApiError(res.errors?.[0]?.message ?? 'GitHub sent no data', 200);
+  return res.data;
+}
+
+interface Page<T> {
+  nodes: T[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+}
+
+/** Pages of a pull request's connection (files, reviewThreads), up to `maxPages` of 100. */
+async function pullRequestPages<T, Extra = unknown>(
+  repo: RemoteRepo,
+  number: number,
+  field: string,
+  o: LookupOptions,
+  maxPages = 30,
+): Promise<{ nodes: T[]; extra?: Extra }> {
+  const [owner, name] = repo.path.split('/');
+  const query = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { id ${field.replace('$PAGE', 'first: 100, after: $cursor')} } }
+}`;
+  const key = field.slice(0, field.indexOf('('));
+  const nodes: T[] = [];
+  let cursor: string | null = null;
+  let extra: Extra | undefined;
+  for (let i = 0; i < maxPages; i++) {
+    type Data = { repository: { pullRequest: ({ id: string } & Record<string, Page<T>>) | null } | null };
+    const data: Data = await graphql<Data>(repo, query, { owner, name, number, cursor }, o);
+    const pr = data.repository?.pullRequest;
+    if (!pr) break;
+    extra ??= { id: pr.id } as Extra;
+    const page = pr[key];
+    nodes.push(...page.nodes);
+    if (!page.pageInfo.hasNextPage) break;
+    cursor = page.pageInfo.endCursor;
+  }
+  return { nodes, extra };
+}
+
+/** Ids of the first comments of a pull request's resolved review threads. */
+async function githubResolved(repo: RemoteRepo, number: number, o: LookupOptions): Promise<Set<number>> {
+  type Thread = { isResolved: boolean; comments: { nodes: { databaseId: number | null }[] } };
+  const { nodes } = await pullRequestPages<Thread>(repo, number, 'reviewThreads($PAGE) { nodes { isResolved comments(first: 1) { nodes { databaseId } } } pageInfo { hasNextPage endCursor } }', o, 10);
+  return new Set(nodes.filter((t) => t.isResolved).map((t) => t.comments.nodes[0]?.databaseId ?? -1));
+}
+
+/** Which of a pull request's files the signed-in user has marked as viewed on GitHub, and the pull request's GraphQL id. */
+export async function fetchViewedFiles(repo: RemoteRepo, number: number, o: LookupOptions): Promise<{ id: string; files: Record<string, RemoteViewed> }> {
+  type File = { path: string; viewerViewedState: 'VIEWED' | 'UNVIEWED' | 'DISMISSED' };
+  const { nodes, extra } = await pullRequestPages<File, { id: string }>(repo, number, 'files($PAGE) { nodes { path viewerViewedState } pageInfo { hasNextPage endCursor } }', o);
+  if (!extra) throw new RemoteApiError(`Pull request #${number} wasn't found`, 404);
+  const files: Record<string, RemoteViewed> = {};
+  for (const f of nodes) files[f.path] = f.viewerViewedState === 'VIEWED' ? 'viewed' : f.viewerViewedState === 'DISMISSED' ? 'dismissed' : 'unviewed';
+  return { id: extra.id, files };
+}
+
+/** Marks a pull request's file as viewed on GitHub, or not. */
+export async function setFileViewed(repo: RemoteRepo, pullRequestId: string, file: string, viewed: boolean, o: LookupOptions): Promise<void> {
+  const name = viewed ? 'markFileAsViewed' : 'unmarkFileAsViewed';
+  await graphql(repo, `mutation($id: ID!, $path: String!) { ${name}(input: { pullRequestId: $id, path: $path }) { clientMutationId } }`, { id: pullRequestId, path: file }, o);
 }

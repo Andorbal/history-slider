@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   WorkingIndex,
+  blobsAt,
   commitStop,
   defaultRefs,
   fileTrack,
@@ -286,5 +287,23 @@ describe('fileTrack', () => {
       { id: rename, status: 'R', oldPath: 'a.txt', path: 'b.txt' },
       { id: tip, status: 'M', path: 'b.txt' },
     ]);
+  });
+});
+
+describe('blobsAt', () => {
+  it("gives each file's blob at a commit, deleted ones and all, and nothing for a commit that isn't here", async () => {
+    const repo = new TestRepo();
+    try {
+      repo.write('a.txt', 'a\n');
+      repo.write('dir/b c.txt', 'b\n');
+      const sha = repo.commit('one');
+      const blobs = await blobsAt('git', repo.root, sha, ['a.txt', 'dir/b c.txt', 'gone.txt']);
+      expect(blobs['a.txt']).toBe(repo.git('rev-parse', `${sha}:a.txt`).trim());
+      expect(blobs['dir/b c.txt']).toBe(repo.git('rev-parse', `${sha}:dir/b c.txt`).trim());
+      expect(blobs['gone.txt']).toBe('deleted');
+      expect(await blobsAt('git', repo.root, 'f'.repeat(40), ['a.txt'])).toEqual({});
+    } finally {
+      repo.dispose();
+    }
   });
 });

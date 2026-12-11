@@ -597,3 +597,82 @@ test('a host that does not allow editing keeps the working copy read-only', asyn
   await expect(page.locator('.edit-tools')).toBeHidden();
   expect(problems).toEqual([]);
 });
+
+/** Clicks a button of the diff gutter's toolbar for the change on the line with this text. */
+async function gutterAction(page: Page, lineText: string, label: string) {
+  const line = page.locator('.editor.modified .view-line', { hasText: lineText });
+  await line.hover();
+  const y = (await line.boundingBox())!.y + 2;
+  const items = page.locator('.monaco-diff-editor .gutterItem');
+  for (let i = 0; i < (await items.count()); i++) {
+    const box = await items.nth(i).boundingBox();
+    if (box && box.y <= y && box.y + box.height >= y) {
+      await items.nth(i).locator(`.action-label[aria-label="${label}"]`).click();
+      return;
+    }
+  }
+  throw new Error(`no gutter toolbar at "${lineText}"`);
+}
+
+type StageMessage = Extract<WebviewMessage, { type: 'stage' }>;
+const stageMessages = async (page: Page) => (await sent(page)).filter((m) => m.type === 'stage') as StageMessage[];
+
+test('changes can be staged from the gutter, the context menu keys or the toolbar', async ({ page }) => {
+  const problems = await open(page);
+  await waitForDiff(page);
+  await expect(page.locator('[data-cmd="stageAll"]')).toBeVisible();
+  await expect(page.locator('[data-cmd="unstageAll"]')).toBeHidden();
+  const line = ((await debug(page, (d) => d.modified()))!.split('\n').findIndex((l) => l.includes('answer = 42')) ?? -1) + 1;
+  expect(line).toBeGreaterThan(0);
+
+  // Beside Monaco's own Revert Block, the way VS Code shows unstaged changes.
+  await gutterAction(page, 'answer = 42', 'Stage Block');
+  await expect.poll(async () => (await stageMessages(page)).length).toBe(1);
+  const [block] = await stageMessages(page);
+  expect(block.unstage).toBe(false);
+  expect(block.ranges![0].start).toBeLessThanOrEqual(line);
+  expect(block.ranges![0].end).toBeGreaterThanOrEqual(line);
+
+  // VS Code's keys for Stage Selected Ranges, on the cursor's line.
+  await page.locator('.editor.modified .view-line', { hasText: 'answer = 42' }).click();
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.keyboard.press('ControlOrMeta+Alt+s');
+  await expect.poll(async () => (await stageMessages(page)).length).toBe(2);
+  expect((await stageMessages(page))[1]).toEqual({ type: 'stage', unstage: false, ranges: [{ start: line, end: line }] });
+
+  // And in the diff's context menu.
+  await page.locator('.editor.modified .view-line', { hasText: 'answer = 42' }).click({ button: 'right' });
+  await expect(page.locator('.monaco-menu .action-label', { hasText: 'Stage Selected Ranges' })).toBeVisible();
+  await expect(page.locator('.monaco-menu .action-label', { hasText: 'Unstage Selected Ranges' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // The whole file from the toolbar.
+  await page.locator('[data-cmd="stageAll"]').click();
+  await expect.poll(async () => (await stageMessages(page)).length).toBe(3);
+  expect((await stageMessages(page))[2]).toEqual({ type: 'stage', unstage: false });
+  expect(problems).toEqual([]);
+});
+
+test('with the new side on the staged version, changes can be unstaged instead', async ({ page }) => {
+  const problems = await open(page);
+  await waitForDiff(page);
+  await drag(page, 'new', stops.length - 2);
+  await waitForDiff(page);
+  expect((await debug(page, (d) => d.ordered()))[1]).toBe(STAGED_ID);
+  await expect(page.locator('[data-cmd="stageAll"]')).toBeHidden();
+  await expect(page.locator('[data-cmd="unstageAll"]')).toBeVisible();
+  await page.locator('.editor.modified .view-line', { hasText: 'staged: validate input first' }).hover();
+  await expect(page.locator('.monaco-diff-editor .gutterItem .action-label[aria-label="Stage Block"]')).toHaveCount(0);
+  await gutterAction(page, 'staged: validate input first', 'Unstage Block');
+  await expect.poll(async () => (await stageMessages(page)).length).toBe(1);
+  expect((await stageMessages(page))[0].unstage).toBe(true);
+  await page.locator('[data-cmd="unstageAll"]').click();
+  await expect.poll(async () => (await stageMessages(page)).length).toBe(2);
+  expect((await stageMessages(page))[1]).toEqual({ type: 'stage', unstage: true });
+
+  // Two commits: nothing to stage or unstage.
+  await drag(page, 'new', LATEST);
+  await waitForDiff(page);
+  await expect(page.locator('.stage-tools')).toBeHidden();
+  expect(problems).toEqual([]);
+});

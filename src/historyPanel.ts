@@ -6,6 +6,7 @@ import { gitPath, onRepositoryChange } from './gitExtension';
 import { revisionUri } from './revisionProvider';
 import { BUILD_ID } from './shared/build';
 import { makeNonce, webviewHtml } from './webviewHtml';
+import { EditQueue, openDocument, stageWorkingCopy } from './workingCopy';
 import {
   WORKING_ID,
   type ContentResult,
@@ -14,7 +15,6 @@ import {
   type InitPayload,
   type PanelState,
   type Stop,
-  type TextEdit,
   type WebviewMessage,
 } from './shared/protocol';
 
@@ -72,10 +72,8 @@ export class HistoryPanel {
   private disposed = false;
   private readonly rev?: string;
   private readonly revLabel?: string;
-  /** Edits from the panel are applied one at a time, in order. */
-  private editQueue: Promise<void> = Promise.resolve();
-  /** The last panel edit applied to the document (see `TextEdit`). */
-  private appliedEditSeq = 0;
+  /** Edits from the panel, applied to the file's document one at a time. */
+  private readonly edits = new EditQueue();
 
   static show(
     extensionUri: vscode.Uri,
@@ -226,12 +224,19 @@ export class HistoryPanel {
           await vscode.commands.executeCommand('workbench.action.reloadWindow');
           break;
         case 'editWorking':
-          this.queueEdit(m.seq, m.edits);
+          this.edits.push(this.uri, m.seq, m.edits, () => this.scheduleWorkingCopyUpdate(), !this.canEdit());
           break;
         case 'saveWorking':
-          await this.editQueue;
-          await this.openDocument()?.save();
+          await this.edits.save(this.uri);
           break;
+        case 'stage': {
+          const h = this.history;
+          if (!h || !this.canStage()) break;
+          await stageWorkingCopy({ git: h.options.git, root: h.options.root, file: h.options.relPath, unstage: m.unstage, ranges: m.ranges }, this.edits);
+          // The repository watcher reloads the staged stop; don't wait for it.
+          this.scheduleRepositoryCheck();
+          break;
+        }
       }
     } catch (err) {
       void vscode.window.showErrorMessage(`History Slider: ${(err as Error).message}`);
@@ -242,29 +247,9 @@ export class HistoryPanel {
     return !this.rev && this.uri.scheme === 'file' && config().get('editWorkingCopy', true);
   }
 
-  /**
-   * Applies the panel's edits to the file's document, as if typed in an
-   * editor: the file becomes dirty until it is saved, and VS Code can undo them.
-   */
-  private queueEdit(seq: number, edits: TextEdit[]): void {
-    this.editQueue = this.editQueue.then(async () => {
-      try {
-        if (!this.canEdit()) throw new Error('Editing the working copy is turned off (historySlider.editWorkingCopy).');
-        const doc = this.openDocument() ?? (await vscode.workspace.openTextDocument(this.uri));
-        const edit = new vscode.WorkspaceEdit();
-        for (const e of edits) {
-          const range = new vscode.Range(e.startLine - 1, e.startColumn - 1, e.endLine - 1, e.endColumn - 1);
-          edit.replace(doc.uri, doc.validateRange(range), e.text);
-        }
-        if (!(await vscode.workspace.applyEdit(edit))) throw new Error('VS Code did not apply the edit.');
-      } catch (err) {
-        void vscode.window.showErrorMessage(`History Slider: could not edit ${path.basename(this.uri.fsPath)}: ${(err as Error).message}`);
-        // Make the panel take the document as it is, whatever it has shown.
-        this.scheduleWorkingCopyUpdate();
-      } finally {
-        this.appliedEditSeq = Math.max(this.appliedEditSeq, seq);
-      }
-    });
+  /** Staging needs the file's repository (another branch's history has no index of its own). */
+  private canStage(): boolean {
+    return !this.rev && this.uri.scheme === 'file';
   }
 
   /** (Re)loads history and sends the full state to the webview. */
@@ -291,6 +276,7 @@ export class HistoryPanel {
       rev: this.rev,
       revLabel: this.revLabel,
       editable: this.canEdit(),
+      canStage: this.canStage(),
     };
     let history: FileHistory;
     try {
@@ -424,6 +410,7 @@ export class HistoryPanel {
         rev: this.rev,
         revLabel: this.revLabel,
         editable: this.canEdit(),
+        canStage: this.canStage(),
         selection: sel,
       },
     });
@@ -442,8 +429,7 @@ export class HistoryPanel {
   }
 
   private openDocument(): vscode.TextDocument | undefined {
-    const key = this.uri.toString();
-    return vscode.workspace.textDocuments.find((d) => d.uri.toString() === key);
+    return openDocument(this.uri);
   }
 
   /** VS Code's language for the file when it is open; otherwise the webview guesses from the extension. */
@@ -479,8 +465,7 @@ export class HistoryPanel {
 
   private async workingContent(requestId: number): Promise<ContentResult> {
     // Include every edit the panel has sent so far, so it can tell this text is current.
-    await this.editQueue;
-    const editSeq = this.appliedEditSeq;
+    const editSeq = await this.edits.settled();
     return { ...(await this.readWorking(requestId)), editSeq };
   }
 

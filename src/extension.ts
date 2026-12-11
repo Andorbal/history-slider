@@ -31,8 +31,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('historySlider')) return;
-      const branchKeys = ['lookUpPullRequests', 'gitlabHosts', 'githubEnterpriseHosts'];
-      if (branchKeys.some((k) => e.affectsConfiguration(`historySlider.${k}`))) BranchPanel.reloadAll();
+      const branchKeys = ['lookUpPullRequests', 'gitlabHosts', 'githubEnterpriseHosts', 'showReviewComments', 'syncViewedWithGitHub'];
+      if (branchKeys.some((k) => e.affectsConfiguration(`historySlider.${k}`))) BranchPanel.reloadAll(true);
       const historyKeys = ['pageSize', 'followRenames', 'firstParentOnly', 'showStaged', 'maxFileSizeMB', 'editWorkingCopy'];
       if (historyKeys.some((k) => e.affectsConfiguration(`historySlider.${k}`))) {
         HistoryPanel.reloadAll();

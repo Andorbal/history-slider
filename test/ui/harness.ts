@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
 import * as path from 'path';
-import type { PullRequestInfo, RemoteInfo, ViewedFiles } from '../../src/shared/branchProtocol';
+import type { PullRequestInfo, RemoteInfo, RemoteViewedState, ReviewThread, ViewedFiles } from '../../src/shared/branchProtocol';
 import type { DiffOptions } from '../../src/shared/protocol';
 import { webviewHtml } from '../../src/webviewHtml';
 import { buildBranchFixture } from './branchFixture';
@@ -20,6 +20,10 @@ export interface Scenario {
   remote?: RemoteInfo;
   /** Branch view: the branch's pull request, sent after init. */
   pr?: PullRequestInfo;
+  /** Branch view: the pull request's review comments, sent after it. */
+  threads?: ReviewThread[];
+  /** Branch view: the pull request's files viewed on GitHub, sent after it. */
+  remoteViewed?: RemoteViewedState;
   theme?: keyof typeof THEMES;
   fixture?: FixtureOptions;
   /** Makes the host answer init with this error. */

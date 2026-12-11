@@ -463,7 +463,7 @@
         "historySlider.editWorkingCopy": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "When the newer side of a file's History Slider is the working copy, edit it right in the diff, with buttons to revert each change to the older side. Edits go to the file in VS Code (unsaved until you save)."
+          "markdownDescription": "When the newer side of the diff is the working copy (in a file's History Slider, or the Branch History Slider of the checked-out branch), edit it right in the diff, with buttons to revert each change to the older side. Edits go to the file in VS Code (unsaved until you save)."
         },
         "historySlider.showEditorTitleButton": {
           "type": "boolean",
@@ -474,6 +474,16 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Find the branch's pull request (GitHub) or merge request (GitLab) and show it in the Branch History Slider. Public repositories need no sign-in. For private ones, sign in to GitHub in VS Code (**History Slider: Sign In to GitHub for Pull Requests**) or store a GitLab token (**History Slider: Set GitLab Access Token**)."
+        },
+        "historySlider.showReviewComments": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the review comments of the branch's pull request (GitHub) or merge request (GitLab) in the Branch History Slider's diff, under the lines they are on. Needs `#historySlider.lookUpPullRequests#`."
+        },
+        "historySlider.syncViewedWithGitHub": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Sync the files marked as viewed in the Branch History Slider with the **Viewed** checkboxes of the branch's open pull request on GitHub, both ways. Needs you to be signed in to GitHub in VS Code (**History Slider: Sign In to GitHub for Pull Requests**). GitLab doesn't share its viewed files, so merge requests aren't synced."
         },
         "historySlider.gitlabHosts": {
           "type": "array",

@@ -534,6 +534,30 @@ export async function hashWorkingFiles(git: string, root: string, files: FileCha
   }
 }
 
+/**
+ * Each file's blob at a commit ('deleted' for files not in it), to tell
+ * whether a version viewed here is the one a pull request has. Empty when the
+ * commit isn't in the repository (not fetched).
+ */
+export async function blobsAt(git: string, root: string, sha: string, files: readonly string[]): Promise<Record<string, string>> {
+  try {
+    await runGit(git, ['cat-file', '-e', `${sha}^{commit}`], root);
+  } catch {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const f of files) out[f] = 'deleted';
+  for (let i = 0; i < files.length; i += 200) {
+    const chunk = files.slice(i, i + 200);
+    const text = await runGitText(git, ['ls-tree', '-r', '-z', '--full-tree', sha, '--', ...chunk], root, undefined, { GIT_LITERAL_PATHSPECS: '1' });
+    for (const entry of text.split('\0')) {
+      const m = /^\d+ \w+ ([0-9a-f]+)\t(.*)$/s.exec(entry);
+      if (m && m[2] in out) out[m[2]] = m[1];
+    }
+  }
+  return out;
+}
+
 export interface WorkingStatus {
   /** The index differs from HEAD. */
   staged: boolean;

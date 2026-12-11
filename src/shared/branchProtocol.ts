@@ -2,7 +2,7 @@
  * Messages and types for the branch view, shared by the extension host and the webview.
  * Keep this file free of runtime imports other than types.
  */
-import type { ContentResult, DiffOptions, Stop } from './protocol';
+import type { ContentResult, DiffOptions, LineRange, Stop, TextEdit } from './protocol';
 
 /** A branch the branch view can show. */
 export interface BranchInfo {
@@ -137,6 +137,12 @@ export interface BranchInitPayload {
   viewed?: ViewedFiles;
   /** Where the branch's pull request or merge request lives, when its remote is on GitHub or GitLab. */
   remote?: RemoteInfo;
+  /** The branch is checked out, so its working copy can be edited in the diff (see InitPayload.editable). */
+  editable?: boolean;
+  /** The branch is checked out, so changes can be staged and unstaged from the diff. */
+  canStage?: boolean;
+  /** Show the pull request's review comments in the diff. */
+  showComments?: boolean;
   error?: string;
 }
 
@@ -161,6 +167,56 @@ export interface PullRequestInfo {
   baseBranch: string;
   /** The commit it was last pushed with. */
   headSha?: string;
+  /** GitHub's GraphQL id, for marking files as viewed. */
+  nodeId?: string;
+}
+
+/** How GitHub shows a file of a pull request to the signed-in user: viewed, not, or viewed before it changed again. */
+export type RemoteViewed = 'viewed' | 'unviewed' | 'dismissed';
+
+/** The pull request's files marked as viewed on GitHub, for syncing with the ones marked here. */
+export interface RemoteViewedState {
+  files: Record<string, RemoteViewed>;
+  /**
+   * Each file's blob at the pull request's head commit ('deleted' when it is
+   * gone there): GitHub's viewed means viewed at that version. Empty when
+   * that commit hasn't been fetched.
+   */
+  headBlobs: Record<string, string>;
+  /** Whether each file was viewed on GitHub at the last sync, to tell which side changed since. */
+  synced: Record<string, boolean>;
+}
+
+export interface ReviewComment {
+  author: string;
+  body: string;
+  /** ISO date. */
+  createdAt: string;
+  url?: string;
+}
+
+/** A review comment and its replies on a pull request or merge request, as they are on GitHub or GitLab. */
+export interface ReviewThread {
+  id: string;
+  /** The file's path on the side the comment is on. */
+  path: string;
+  /** The pull request's new side (its head) or old side (its base). */
+  side: 'new' | 'old';
+  /** 1-based line on that side at the pull request's head; missing when the comment is outdated or on the whole file. */
+  line?: number;
+  /** The line it was written on, in the version it was written on. */
+  originalLine?: number;
+  /** The first line of a comment on several lines. */
+  startLine?: number;
+  /** The text of the line commented on (GitHub only), to find it in other versions of the file. */
+  anchor?: string;
+  /** On the whole file rather than a line. */
+  onFile?: boolean;
+  /** The lines it was written on have changed since. */
+  outdated?: boolean;
+  resolved?: boolean;
+  url: string;
+  comments: ReviewComment[];
 }
 
 export type ListMode = 'tree' | 'list';
@@ -241,7 +297,13 @@ export type BranchHostMessage =
   | { type: 'loading'; message: string }
   | { type: 'pullRequest'; pr?: PullRequestInfo }
   /** A context menu command, chosen on a row with this path. */
-  | { type: 'menu'; action: MenuAction; path: string; section: 'file' | 'folder' };
+  | { type: 'menu'; action: MenuAction; path: string; section: 'file' | 'folder' }
+  /** A file's document changed in VS Code (typed in, or saved): its working copy may be different. */
+  | { type: 'documentChanged'; path: string }
+  /** The pull request's review comments. */
+  | { type: 'reviewThreads'; threads: ReviewThread[] }
+  /** The pull request's files marked as viewed on GitHub; missing when they aren't synced. */
+  | { type: 'remoteViewed'; state?: RemoteViewedState };
 
 export type BranchWebviewMessage =
   | { type: 'ready' }
@@ -263,6 +325,16 @@ export type BranchWebviewMessage =
   | { type: 'openUrl'; url: string }
   /** Open the file (at `stopId`, or the newest commit before it) on GitHub or GitLab, or copy that link. */
   | { type: 'remoteLink'; stopId: string; path: string; copy: boolean }
+  /** Edits to a file's working copy in the diff (see the file view's editWorking). */
+  | { type: 'editWorking'; path: string; seq: number; edits: TextEdit[] }
+  | { type: 'saveWorking'; path: string }
+  /** Stage or unstage a file's changes: those on `ranges` of the new side, or all of them. */
+  | { type: 'stage'; path: string; unstage?: boolean; ranges?: LineRange[] }
+  /**
+   * Mark files as viewed (or not) on GitHub. `seen` is what GitHub said for
+   * the files this panel took its state from, to remember as synced.
+   */
+  | { type: 'syncViewed'; mark: string[]; unmark: string[]; seen: Record<string, boolean> }
   | { type: 'reloadWindow' };
 
 /** What the branch webview persists, used to restore the panel after a reload. */

@@ -1,17 +1,20 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { listRefs } from './branchGit';
+import { blobsAt, listRefs } from './branchGit';
 import { BranchHistory } from './branchHistory';
 import { gitPath, onRepositoryChange } from './gitExtension';
 import { HistoryPanel, readDiffOptions } from './historyPanel';
 import {
   PROVIDER_LABEL,
   branchRemote,
+  fetchReviewThreads,
+  fetchViewedFiles,
   fileUrl,
   findPullRequest,
   parseRemoteUrl,
   pullRequestFileUrl,
   remoteUrl,
+  setFileViewed,
   type HostOptions,
   type RemoteRepo,
 } from './remote';
@@ -26,12 +29,16 @@ import {
   type MenuAction,
   type PullRequestInfo,
   type RemoteInfo,
+  type RemoteViewed,
+  type RemoteViewedState,
+  type ReviewThread,
   type RowContext,
   type ViewedFiles,
 } from './shared/branchProtocol';
 import { BUILD_ID } from './shared/build';
-import { STAGED_ID, WORKING_ID } from './shared/protocol';
+import { STAGED_ID, WORKING_ID, type ContentResult } from './shared/protocol';
 import { makeNonce, webviewHtml } from './webviewHtml';
+import { EditQueue, openDocument, stageWorkingCopy } from './workingCopy';
 
 export const BRANCH_VIEW_TYPE = 'historySlider.branch';
 const FILTERS_KEY = 'historySlider.branchFilters';
@@ -108,6 +115,14 @@ export class BranchPanel {
   private prLookup = 0;
   /** Look the pull request up again on the next load, rather than reuse the one found. */
   private refreshPr = false;
+  /** The repository the pull request is in (the upstream one, for a fork), its review comments, and its files viewed on GitHub. */
+  private prRepo?: RemoteRepo;
+  private threads: ReviewThread[] = [];
+  private prViewed?: { id: string; files: Record<string, RemoteViewed> };
+  private syncWarned = false;
+  /** Edits to working copies from the diff, applied to their documents in order. */
+  private readonly edits = new EditQueue();
+  private readonly docTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   static show(context: vscode.ExtensionContext, root: string, options: BranchOpenOptions = {}): BranchPanel {
     const existing = BranchPanel.panels.get(root);
@@ -155,8 +170,12 @@ export class BranchPanel {
     for (const p of BranchPanel.panels.values()) p.post({ type: 'options', options });
   }
 
-  static reloadAll(): void {
-    for (const p of BranchPanel.panels.values()) void p.initialize();
+  /** Reloads every panel; with `refreshPr`, their pull requests (and comments, viewed files) are looked up again too. */
+  static reloadAll(refreshPr = false): void {
+    for (const p of BranchPanel.panels.values()) {
+      p.refreshPr ||= refreshPr;
+      void p.initialize();
+    }
   }
 
   /** Runs a command from the file list's context menu, on the panel it was opened in. */
@@ -212,6 +231,7 @@ export class BranchPanel {
       vscode.workspace.onDidSaveTextDocument((d) => {
         if (d.uri.scheme === 'file' && !path.relative(root, d.uri.fsPath).startsWith('..')) this.scheduleRepositoryCheck();
       }),
+      vscode.workspace.onDidChangeTextDocument((e) => this.onDocumentChange(e.document)),
     );
     void onRepositoryChange(vscode.Uri.file(root), () => this.scheduleRepositoryCheck()).then((d) => {
       if (this.disposed) d.dispose();
@@ -248,10 +268,26 @@ export class BranchPanel {
         case 'getContent': {
           const h = this.history;
           if (!h) break;
-          const result = await h.content(m.requestId, m.stopId, m.path);
+          const result = m.stopId === WORKING_ID ? await this.workingContent(h, m.requestId, m.path) : await h.content(m.requestId, m.stopId, m.path);
           this.post({ type: 'content', result: { ...result, path: m.path } });
           break;
         }
+        case 'editWorking':
+          this.edits.push(this.fileUri(m.path), m.seq, m.edits, () => this.post({ type: 'documentChanged', path: m.path }), !this.canEdit());
+          break;
+        case 'saveWorking':
+          await this.edits.save(this.fileUri(m.path));
+          break;
+        case 'stage': {
+          const h = this.history;
+          if (!h?.branch.head) break;
+          await stageWorkingCopy({ git: h.options.git, root: this.root, file: m.path, unstage: m.unstage, ranges: m.ranges }, this.edits);
+          this.scheduleRepositoryCheck();
+          break;
+        }
+        case 'syncViewed':
+          await this.syncViewed(m.mark, m.unmark, m.seen);
+          break;
         case 'track': {
           const h = this.history;
           if (!h) break;
@@ -300,6 +336,41 @@ export class BranchPanel {
 
   private viewedKey(branch: string): string {
     return `${VIEWED_KEY}\0${this.root}\0${branch}`;
+  }
+
+  private fileUri(file: string): vscode.Uri {
+    return vscode.Uri.file(path.join(this.root, ...file.split('/')));
+  }
+
+  /** The checked-out branch's working copies can be edited in the diff. */
+  private canEdit(): boolean {
+    return !!this.history?.branch.head && config().get('editWorkingCopy', true);
+  }
+
+  /** A file's working copy as VS Code has it (with unsaved changes), and the last edit from the panel it includes. */
+  private async workingContent(h: BranchHistory, requestId: number, file: string): Promise<ContentResult> {
+    const editSeq = await this.edits.settled();
+    const doc = openDocument(this.fileUri(file));
+    if (!doc) return { ...(await h.content(requestId, WORKING_ID, file)), editSeq };
+    const text = doc.getText();
+    if (text.length > h.options.maxBytes) return { requestId, stopId: WORKING_ID, tooLarge: true, editSeq };
+    return { requestId, stopId: WORKING_ID, text, editSeq };
+  }
+
+  /** Tells the panel a file's document changed (typed in, here or in an editor), at most every 300 ms per file. */
+  private onDocumentChange(doc: vscode.TextDocument): void {
+    if (doc.uri.scheme !== 'file' || !this.history?.branch.head) return;
+    const rel = path.relative(this.root, doc.uri.fsPath);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+    const file = rel.split(path.sep).join('/');
+    clearTimeout(this.docTimers.get(file));
+    this.docTimers.set(
+      file,
+      setTimeout(() => {
+        this.docTimers.delete(file);
+        this.post({ type: 'documentChanged', path: file });
+      }, 300),
+    );
   }
 
   private viewed(branch: string): ViewedFiles {
@@ -380,7 +451,12 @@ export class BranchPanel {
     this.baseSha = undefined;
     this.panel.title = `Branch: ${history.branch.name}`;
     this.remote = await this.resolveRemote(history).catch(() => undefined);
-    if (!sameBranch) this.pr = undefined;
+    if (!sameBranch) {
+      this.pr = undefined;
+      this.prRepo = undefined;
+      this.threads = [];
+      this.prViewed = undefined;
+    }
     this.post({
       type: 'init',
       payload: {
@@ -397,6 +473,9 @@ export class BranchPanel {
         reset: pending.reset,
         viewed: this.viewed(history.branch.ref),
         remote: this.remoteInfo(),
+        editable: this.canEdit(),
+        canStage: history.branch.head,
+        showComments: config().get('showReviewComments', true),
       },
     });
     void this.lookUpPullRequest(!sameBranch || this.refreshPr);
@@ -413,12 +492,11 @@ export class BranchPanel {
     const h = this.history;
     const seq = ++this.prLookup;
     if (!h || !config().get('lookUpPullRequests', true)) {
-      this.pr = undefined;
-      this.post({ type: 'pullRequest', pr: undefined });
+      this.setPullRequest(undefined, undefined);
       return;
     }
     if (this.pr && !force) {
-      this.post({ type: 'pullRequest', pr: this.pr });
+      await this.sendReview();
       return;
     }
     const upstream = h.refs.find((r) => r.ref === h.branch.ref)?.upstream;
@@ -429,6 +507,7 @@ export class BranchPanel {
     // A pull request from a fork is opened on the repository it was forked from.
     const candidates = [where.remote, 'upstream', 'origin'].filter((r, i, all) => h.remotes.includes(r) && all.indexOf(r) === i);
     let found: PullRequestInfo | undefined;
+    let foundIn: RemoteRepo | undefined;
     for (const name of candidates) {
       const repo = name === where.remote ? push : await remoteUrl(h.options.git, h.options.root, name).then((u) => u && parseRemoteUrl(u, hostOptions()));
       if (!repo) continue;
@@ -437,11 +516,95 @@ export class BranchPanel {
       } catch {
         found = undefined;
       }
-      if (found) break;
+      if (found) {
+        foundIn = repo;
+        break;
+      }
     }
     if (seq !== this.prLookup || h !== this.history || this.disposed) return;
-    this.pr = found;
-    this.post({ type: 'pullRequest', pr: found });
+    this.setPullRequest(found, foundIn);
+    if (!found || !foundIn) return;
+    // Comments and viewed files are extras: without them (signed out, offline) the panel works the same.
+    const token = await this.token(foundIn);
+    const [threads, viewed] = await Promise.all([
+      config().get('showReviewComments', true) ? fetchReviewThreads(foundIn, found, { token }).catch(() => []) : [],
+      this.canSyncViewed(found, foundIn, token) ? fetchViewedFiles(foundIn, found.number, { token }).catch(() => undefined) : undefined,
+    ]);
+    if (seq !== this.prLookup || h !== this.history || this.disposed) return;
+    this.threads = threads;
+    this.prViewed = viewed;
+    await this.sendReview();
+  }
+
+  private setPullRequest(pr: PullRequestInfo | undefined, repo: RemoteRepo | undefined): void {
+    this.pr = pr;
+    this.prRepo = repo;
+    this.threads = [];
+    this.prViewed = undefined;
+    this.post({ type: 'pullRequest', pr });
+  }
+
+  /** Viewed files are synced with an open pull request on GitHub, when signed in (GitHub only says what the signed-in user viewed). */
+  private canSyncViewed(pr: PullRequestInfo, repo: RemoteRepo, token: string | undefined): boolean {
+    return repo.provider === 'github' && !!token && (pr.state === 'open' || pr.state === 'draft') && config().get('syncViewedWithGitHub', true);
+  }
+
+  /** Sends the pull request and what was found with it: its review comments, and its files viewed on GitHub. */
+  private async sendReview(): Promise<void> {
+    const h = this.history;
+    const pr = this.pr;
+    this.post({ type: 'pullRequest', pr });
+    if (!h || !pr) return;
+    this.post({ type: 'reviewThreads', threads: config().get('showReviewComments', true) ? this.threads : [] });
+    this.post({ type: 'remoteViewed', state: await this.remoteViewedState(h, pr) });
+  }
+
+  private syncedKey(branch: string, pr: PullRequestInfo): string {
+    return `${VIEWED_KEY}.github\0${this.root}\0${branch}\0${pr.url}`;
+  }
+
+  private async remoteViewedState(h: BranchHistory, pr: PullRequestInfo): Promise<RemoteViewedState | undefined> {
+    const v = this.prViewed;
+    if (!v || !config().get('syncViewedWithGitHub', true)) return undefined;
+    const files = Object.keys(v.files);
+    const headBlobs = pr.headSha ? await blobsAt(h.options.git, this.root, pr.headSha, files).catch(() => ({})) : {};
+    const synced = this.context.workspaceState.get<Record<string, boolean>>(this.syncedKey(h.branch.ref, pr)) ?? {};
+    return { files: { ...v.files }, headBlobs, synced };
+  }
+
+  /**
+   * Marks files as viewed (or not) on GitHub, and remembers what GitHub has
+   * now, so the next sync can tell which side changed since.
+   */
+  private async syncViewed(mark: string[], unmark: string[], seen: Record<string, boolean>): Promise<void> {
+    const h = this.history;
+    const pr = this.pr;
+    const repo = this.prRepo;
+    const v = this.prViewed;
+    if (!h || !pr || !repo || !v) return;
+    const key = this.syncedKey(h.branch.ref, pr);
+    const synced = { ...(this.context.workspaceState.get<Record<string, boolean>>(key) ?? {}), ...seen };
+    const token = await this.token(repo);
+    let failed: string | undefined;
+    for (const [list, on] of [
+      [mark, true],
+      [unmark, false],
+    ] as const) {
+      for (const file of list) {
+        try {
+          await setFileViewed(repo, v.id, file, on, { token });
+          synced[file] = on;
+          v.files[file] = on ? 'viewed' : 'unviewed';
+        } catch (err) {
+          failed ??= (err as Error).message;
+        }
+      }
+    }
+    await this.context.workspaceState.update(key, synced);
+    if (failed && !this.syncWarned) {
+      this.syncWarned = true;
+      void vscode.window.showWarningMessage(`History Slider: couldn't mark files as viewed on GitHub (${failed}). They are still marked here.`);
+    }
   }
 
   private async token(repo: RemoteRepo): Promise<string | undefined> {
@@ -481,10 +644,13 @@ export class BranchPanel {
         selection,
         viewed: this.viewed(h.branch.ref),
         remote: this.remoteInfo(),
+        editable: this.canEdit(),
+        canStage: h.branch.head,
+        showComments: config().get('showReviewComments', true),
       },
     });
     this.pending = {};
-    if (this.pr) this.post({ type: 'pullRequest', pr: this.pr });
+    if (this.pr) void this.sendReview();
   }
 
   private async loadMore(): Promise<void> {
@@ -713,6 +879,7 @@ export class BranchPanel {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.repoTimer);
+    for (const t of this.docTimers.values()) clearTimeout(t);
     BranchPanel.panels.delete(this.root);
     this.history?.dispose();
     this.disposables.forEach((d) => d.dispose());

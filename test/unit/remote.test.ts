@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { describe, expect, it } from 'vitest';
-import { branchRemote, fileUrl, findPullRequest, parseRemoteUrl, pullRequestFileUrl, type Fetch } from '../../src/remote';
+import { branchRemote, fetchReviewThreads, fetchViewedFiles, fileUrl, findPullRequest, hunkAnchor, parseRemoteUrl, pullRequestFileUrl, setFileViewed, type Fetch } from '../../src/remote';
+import type { PullRequestInfo } from '../../src/shared/branchProtocol';
 
 describe('parseRemoteUrl', () => {
   it('understands every way git writes a GitHub remote', () => {
@@ -122,5 +123,131 @@ describe('findPullRequest', () => {
   it('finds nothing when there is none, and fails on errors', async () => {
     expect(await findPullRequest(parseRemoteUrl('https://github.com/a/b')!, 'x', undefined, { fetch: fake([]).fetch })).toBeUndefined();
     await expect(findPullRequest(parseRemoteUrl('https://github.com/a/b')!, 'x', undefined, { fetch: fake({}, 404).fetch })).rejects.toThrow('404');
+  });
+});
+
+/** A fetch that answers each URL from a list of handlers, and records the calls. */
+function routes(handlers: [RegExp, (body: { query?: string; variables?: Record<string, unknown> } | undefined) => unknown][]) {
+  const calls: { url: string; method?: string; headers?: Record<string, string>; body?: { query?: string; variables?: Record<string, unknown> } }[] = [];
+  const fetch: Fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    calls.push({ url, method: init?.method, headers: init?.headers, body });
+    const handler = handlers.find(([re]) => re.test(url));
+    if (!handler) return { ok: false, status: 404, json: async () => ({}) };
+    const data = handler[1](body);
+    return { ok: true, status: 200, json: async () => data };
+  };
+  return { fetch, calls };
+}
+
+const github = parseRemoteUrl('https://github.com/acme/widgets')!;
+const gitlab = parseRemoteUrl('https://gitlab.com/g/p')!;
+const ghPr: PullRequestInfo = { provider: 'github', number: 7, title: 't', url: 'https://github.com/acme/widgets/pull/7', state: 'open', baseBranch: 'main', headSha: 'h2' };
+
+describe('review comments', () => {
+  it('reads the line a GitHub comment is on from the end of its hunk', () => {
+    expect(hunkAnchor('@@ -1,3 +1,4 @@\n a\n+b = 1;\n')).toBe('b = 1;');
+    expect(hunkAnchor('@@ -1 +1 @@\n-gone\r\n')).toBe('gone');
+    expect(hunkAnchor(undefined)).toBeUndefined();
+  });
+
+  it('groups GitHub review comments into threads, with replies in order and resolved ones marked', async () => {
+    const comments = [
+      { id: 1, path: 'src/a.ts', line: 12, original_line: 10, side: 'RIGHT', diff_hunk: '@@ -9 +9,2 @@\n x\n+const a = 1;', body: 'Why?', user: { login: 'ada' }, created_at: '2026-01-01T00:00:00Z', html_url: 'u1' },
+      { id: 3, in_reply_to_id: 1, path: 'src/a.ts', body: 'Because.', user: { login: 'grace' }, created_at: '2026-01-02T00:00:00Z', html_url: 'u3' },
+      { id: 2, path: 'src/b.ts', line: null, original_line: 4, side: 'LEFT', diff_hunk: '@@ -4 +4 @@\n-old()', body: 'Outdated', user: null, created_at: '2026-01-01T00:00:00Z', html_url: 'u2' },
+      { id: 4, path: 'src/c.ts', subject_type: 'file', line: null, body: 'On the file', user: { login: 'ada' }, created_at: '2026-01-01T00:00:00Z', html_url: 'u4' },
+    ];
+    const { fetch, calls } = routes([
+      [/pulls\/7\/comments/, () => comments],
+      [/graphql/, () => ({ data: { repository: { pullRequest: { id: 'PR_1', reviewThreads: { nodes: [{ isResolved: true, comments: { nodes: [{ databaseId: 2 }] } }], pageInfo: { hasNextPage: false, endCursor: null } } } } } })],
+    ]);
+    const threads = await fetchReviewThreads(github, ghPr, { fetch, token: 'tok' });
+    expect(calls[0].url).toBe('https://api.github.com/repos/acme/widgets/pulls/7/comments?per_page=100&page=1');
+    expect(threads).toEqual([
+      {
+        id: 'github:1',
+        path: 'src/a.ts',
+        side: 'new',
+        line: 12,
+        originalLine: 10,
+        startLine: undefined,
+        anchor: 'const a = 1;',
+        onFile: undefined,
+        outdated: undefined,
+        resolved: undefined,
+        url: 'u1',
+        comments: [
+          { author: 'ada', body: 'Why?', createdAt: '2026-01-01T00:00:00Z', url: 'u1' },
+          { author: 'grace', body: 'Because.', createdAt: '2026-01-02T00:00:00Z', url: 'u3' },
+        ],
+      },
+      expect.objectContaining({ id: 'github:2', side: 'old', line: undefined, originalLine: 4, anchor: 'old()', outdated: true, resolved: true }),
+      expect.objectContaining({ id: 'github:4', onFile: true, anchor: undefined, outdated: undefined }),
+    ]);
+    // Without a token there's no GraphQL call, so nothing is known to be resolved.
+    const anon = routes([[/pulls\/7\/comments/, () => comments]]);
+    expect((await fetchReviewThreads(github, ghPr, { fetch: anon.fetch }))[1].resolved).toBeUndefined();
+    expect(anon.calls).toHaveLength(1);
+  });
+
+  it('turns GitLab discussions on lines into threads, leaving out the rest', async () => {
+    const mr: PullRequestInfo = { ...ghPr, provider: 'gitlab', url: 'https://gitlab.com/g/p/-/merge_requests/7' };
+    const note = (id: number, extra: object) => ({ id, body: `note ${id}`, author: { username: 'ada' }, created_at: '2026-01-01T00:00:00Z', ...extra });
+    const { fetch, calls } = routes([
+      [
+        /discussions/,
+        () => [
+          { id: 'd1', notes: [note(1, { resolvable: true, resolved: true, position: { position_type: 'text', new_path: 'a.ts', old_path: 'a.ts', new_line: 5, old_line: null, head_sha: 'h2' } }), note(2, { resolvable: true, resolved: true })] },
+          { id: 'd2', notes: [note(3, { position: { position_type: 'text', new_path: 'b.ts', old_path: 'b-old.ts', new_line: null, old_line: 8, head_sha: 'h1' } })] },
+          { id: 'd3', notes: [note(4, {})] },
+          { id: 'd4', notes: [note(5, { system: true, position: { position_type: 'text', new_path: 'a.ts', new_line: 1 } })] },
+        ],
+      ],
+    ]);
+    const threads = await fetchReviewThreads(gitlab, mr, { fetch, token: 'glpat' });
+    expect(calls[0].url).toBe('https://gitlab.com/api/v4/projects/g%2Fp/merge_requests/7/discussions?per_page=100&page=1');
+    expect(calls[0].headers).toMatchObject({ 'PRIVATE-TOKEN': 'glpat' });
+    expect(threads).toEqual([
+      expect.objectContaining({ id: 'gitlab:d1', path: 'a.ts', side: 'new', line: 5, resolved: true, outdated: undefined, url: `${mr.url}#note_1` }),
+      expect.objectContaining({ id: 'gitlab:d2', path: 'b-old.ts', side: 'old', line: 8, outdated: true }),
+    ]);
+    expect(threads[0].comments.map((c) => c.body)).toEqual(['note 1', 'note 2']);
+  });
+});
+
+describe("GitHub's viewed files", () => {
+  it('reads every page of files, and marks and unmarks them', async () => {
+    const page = (nodes: object[], next: string | null) => ({ data: { repository: { pullRequest: { id: 'PR_kw', files: { nodes, pageInfo: { hasNextPage: !!next, endCursor: next } } } } } });
+    const { fetch, calls } = routes([
+      [
+        /graphql/,
+        (body) =>
+          body?.query?.includes('mutation')
+            ? { data: { markFileAsViewed: { clientMutationId: null } } }
+            : body?.variables?.cursor
+              ? page([{ path: 'c.ts', viewerViewedState: 'DISMISSED' }], null)
+              : page([{ path: 'a.ts', viewerViewedState: 'VIEWED' }, { path: 'b.ts', viewerViewedState: 'UNVIEWED' }], 'next'),
+      ],
+    ]);
+    expect(await fetchViewedFiles(github, 7, { fetch, token: 'tok' })).toEqual({ id: 'PR_kw', files: { 'a.ts': 'viewed', 'b.ts': 'unviewed', 'c.ts': 'dismissed' } });
+    expect(calls[0]).toMatchObject({ url: 'https://api.github.com/graphql', method: 'POST', headers: { Authorization: 'Bearer tok' }, body: { variables: { owner: 'acme', name: 'widgets', number: 7, cursor: null } } });
+    expect(calls[1].body!.variables!.cursor).toBe('next');
+    await setFileViewed(github, 'PR_kw', 'a.ts', true, { fetch, token: 'tok' });
+    expect(calls[2].body).toMatchObject({ variables: { id: 'PR_kw', path: 'a.ts' } });
+    expect(calls[2].body!.query).toContain('markFileAsViewed');
+  });
+
+  it('needs a sign-in, and reports GraphQL errors', async () => {
+    await expect(fetchViewedFiles(github, 7, {})).rejects.toThrow('sign-in');
+    const { fetch } = routes([[/graphql/, () => ({ errors: [{ message: 'Resource not accessible' }] })]]);
+    await expect(setFileViewed(github, 'PR_kw', 'a.ts', false, { fetch, token: 'tok' })).rejects.toThrow('Resource not accessible');
+  });
+
+  it('talks to GitHub Enterprise Server at its own GraphQL address', async () => {
+    const ghe = parseRemoteUrl('https://git.acme.dev/team/app', { githubHosts: ['git.acme.dev'] })!;
+    const { fetch, calls } = routes([[/graphql/, () => ({ data: {} })]]);
+    await setFileViewed(ghe, 'id', 'a.ts', true, { fetch, token: 'tok' });
+    expect(calls[0].url).toBe('https://git.acme.dev/api/graphql');
   });
 });

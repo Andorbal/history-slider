@@ -13,7 +13,7 @@ import {
 } from '../src/shared/protocol';
 import { BUILD_ID } from '../src/shared/build';
 import { Card, type CardRole } from './card';
-import { DiffView, type DiffStats, type Reveal } from './diffView';
+import { DiffView, type StageMode, type DiffStats, type Reveal } from './diffView';
 import { escapeHtml, plural, relativeTime, stopLabel } from './format';
 import { resolveLanguage } from './languages';
 import { Slider, type InspectMode } from './slider';
@@ -49,6 +49,8 @@ const SHORTCUTS: [string, string][] = [
   ['R', 'Reset to latest commit ↔ working copy'],
   ['O', 'Open this comparison in the VS Code diff editor'],
   ['Ctrl+S / ⌘S in the diff', 'Save the working copy after editing it'],
+  ['Ctrl+K Ctrl+Alt+S in the diff', 'Stage the changes on the selected lines'],
+  ['Ctrl+K Ctrl+N in the diff', 'Unstage the selected lines (new side on Staged)'],
   ['Shift+click Older', 'Load the whole history'],
 ];
 
@@ -66,6 +68,7 @@ export class App {
     | 'newSide'
     | 'stats'
     | 'editTools'
+    | 'stageTools'
     | 'diffHost'
     | 'overlay'
     | 'status'
@@ -141,6 +144,10 @@ export class App {
           <button data-cmd="revertAll" title="Revert every change: make the working copy the same as the old side. Undo with Ctrl+Z."><span class="hsi hsi-discard"></span></button>
           <button data-cmd="save" title="Save the working copy (Ctrl+S)"><span class="hsi hsi-save"></span></button>
         </div>
+        <div class="stage-tools" hidden>
+          <button data-cmd="stageAll" title="Stage all of the working copy's changes to this file"><span class="hsi hsi-add"></span></button>
+          <button data-cmd="unstageAll" title="Unstage all of this file's staged changes"><span class="hsi hsi-remove"></span></button>
+        </div>
         <div class="nav">
           <button data-cmd="prevChange" title="Previous change (Shift+N)"><span class="hsi hsi-arrow-up"></span></button>
           <button data-cmd="nextChange" title="Next change (N)"><span class="hsi hsi-arrow-down"></span></button>
@@ -152,7 +159,8 @@ export class App {
         <div class="help-head"><strong>Keyboard shortcuts</strong><button data-cmd="help" title="Close"><span class="hsi hsi-close"></span></button></div>
         <table>${SHORTCUTS.map(([k, v]) => `<tr><td><kbd>${escapeHtml(k)}</kbd></td><td>${escapeHtml(v)}</td></tr>`).join('')}</table>
         <p>Whichever handle is further left is always the <em>old</em> side of the diff.</p>
-        <p>When the new side is the working copy you can edit it right in the diff. Hover a change and click its arrow to revert it to the old side. Edits go to the file in VS Code, unsaved until you save.</p>
+        <p>When the new side is the working copy you can edit it right in the diff. Hover a change and click its arrow to revert it to the old side, or + to stage it. Edits go to the file in VS Code, unsaved until you save.</p>
+        <p>With the new side on <em>Staged</em>, hover a change and click − to unstage it.</p>
       </div>
       <div class="toast" hidden></div>`;
     const q = (sel: string) => this.root.querySelector(sel) as HTMLElement;
@@ -165,6 +173,7 @@ export class App {
       newSide: q('.side.new'),
       stats: q('.stats'),
       editTools: q('.edit-tools'),
+      stageTools: q('.stage-tools'),
       diffHost: q('.diff'),
       overlay: q('.overlay'),
       status: q('.status'),
@@ -305,6 +314,7 @@ export class App {
     this.diff ??= new DiffView(this.el.diffHost, this.el.overlay, this.options, (s) => this.renderStats(s), {
       onEdit: (edits) => this.onEdit(edits),
       onSave: () => this.save(),
+      onStage: (unstage, ranges) => this.post({ type: 'stage', unstage, ranges }),
     });
   }
 
@@ -495,6 +505,18 @@ export class App {
     if (this.canEdit()) this.post({ type: 'saveWorking' });
   }
 
+  /**
+   * The new side's changes can be staged (it is the working copy) or unstaged
+   * (it is the staged version), against whatever the old side is.
+   */
+  private stageMode(): StageMode {
+    const { oldStop, newStop } = this.ordered();
+    if (!this.payload?.canStage || !newStop || oldStop?.id === newStop.id) return undefined;
+    if (newStop.kind === 'working') return 'stage';
+    if (newStop.kind === 'staged') return 'unstage';
+    return undefined;
+  }
+
   // ---- rendering ----
 
   private renderHeader(): void {
@@ -543,6 +565,11 @@ export class App {
     this.el.newSide.innerHTML = this.sideHtml(newStop, 'new', editable);
     this.el.editTools.hidden = !editable;
     this.root.querySelector<HTMLButtonElement>('[data-cmd="save"]')!.disabled = !newStop?.dirty;
+    const stage = this.stageMode();
+    this.el.stageTools.hidden = !stage;
+    this.root.querySelector<HTMLElement>('[data-cmd="stageAll"]')!.hidden = stage !== 'stage';
+    this.root.querySelector<HTMLElement>('[data-cmd="unstageAll"]')!.hidden = stage !== 'unstage';
+    this.diff?.setStaging(stage);
     this.el.oldSide.title = oldStop ? this.sideTitle(oldStop) : '';
     this.el.newSide.title = newStop ? this.sideTitle(newStop) : '';
   }
@@ -666,6 +693,10 @@ export class App {
         break;
       case 'save':
         this.save();
+        break;
+      case 'stageAll':
+      case 'unstageAll':
+        if (this.stageMode() === (cmd === 'stageAll' ? 'stage' : 'unstage')) this.post({ type: 'stage', unstage: cmd === 'unstageAll' });
         break;
       case 'refresh':
         this.post({ type: 'refresh' });

@@ -44,6 +44,8 @@ export interface RowLook {
   dirViewed(dir: DirNode): 'all' | 'some' | undefined;
   /** The row's `data-vscode-context`, for VS Code's context menu. */
   context(row: Row): RowContext | undefined;
+  /** How many review comments are on the file (and how many of them are unresolved). */
+  comments?(file: FileChange): { total: number; open: number } | undefined;
 }
 
 /** Short tags that say more than the status letter. */
@@ -247,6 +249,7 @@ export class FileList {
       ${dir ? `<span class="fl-dir">${escapeHtml(dir)}</span>` : ''}
       ${from ? `<span class="fl-from">← ${escapeHtml(from)}</span>` : ''}
       ${tags}
+      ${commentsHtml(this.look?.comments?.(f))}
       <span class="fl-stats">${statsHtml(f.added, f.deleted, f.binary)}</span>
       <span class="fl-actions">
         <button data-row-action="history" title="Open in a new History Slider (Shift+Enter)"><span class="hsi hsi-history"></span></button>
@@ -396,4 +399,10 @@ function viewedButton(viewed: ViewedStatus): string {
         ? ['hsi-history', 'Changed since you viewed it. Click to mark this version as viewed (V)']
         : ['hsi-circle-large-outline', 'Mark as viewed (V)'];
   return `<button class="fl-viewed" data-row-action="viewed" role="checkbox" aria-checked="${viewed === 'viewed'}" title="${title}"><span class="hsi ${icon}"></span></button>`;
+}
+
+function commentsHtml(c: { total: number; open: number } | undefined): string {
+  if (!c?.total) return '';
+  const title = `${c.total === 1 ? '1 review comment' : `${c.total.toLocaleString()} review comments`}${c.open !== c.total ? `, ${c.open.toLocaleString()} unresolved` : ''}`;
+  return `<span class="fl-comments${c.open ? '' : ' resolved'}" title="${title}"><span class="hsi hsi-comment"></span>${c.total.toLocaleString()}</span>`;
 }

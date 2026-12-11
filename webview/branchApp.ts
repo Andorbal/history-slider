@@ -14,21 +14,24 @@ import {
   type MenuAction,
   type PullRequestInfo,
   type RemoteInfo,
+  type RemoteViewedState,
   type RepoDiff,
+  type ReviewThread,
   type RowContext,
   type SortMode,
 } from '../src/shared/branchProtocol';
 import { BUILD_ID } from '../src/shared/build';
-import type { ContentResult, DiffOptions, Stop } from '../src/shared/protocol';
+import { WORKING_ID, type ContentResult, type DiffOptions, type LineRange, type Stop, type TextEdit } from '../src/shared/protocol';
 import { Card, type CardRole } from './card';
-import { DiffView, type DiffStats } from './diffView';
+import { placeThreads, threadHtml } from './comments';
+import { DiffView, type DiffStats, type StageMode } from './diffView';
 import { allDirs, basename, buildTree, compileQuery, dirname, filterFiles, listRows, treeRows, type DirNode, type Row } from './fileFilter';
 import { FileList, KINDS, badgeHtml, renamedFrom, statsHtml } from './fileList';
 import { escapeHtml, plural, relativeTime, stopLabel } from './format';
 import { resolveLanguage } from './languages';
 import { Slider, type InspectMode } from './slider';
 import { orderSelection } from './sliderModel';
-import { countViewed, filesUnder, nodeFiles, setViewed, toViewedFiles, viewedStatus } from './review';
+import { countViewed, filesUnder, mergeRemoteViewed, nodeFiles, remoteViewedChanges, setViewed, toViewedFiles, viewedStatus } from './review';
 
 export interface BranchHostApi {
   postMessage(message: BranchWebviewMessage): void;
@@ -65,6 +68,10 @@ const SHORTCUTS: [string, string][] = [
   ['O', 'Open the file in the VS Code diff editor'],
   ['V', 'Mark the file as viewed (and go to the next one), or not viewed'],
   ['Shift+V', 'Hide / show the files marked as viewed'],
+  ['M', 'Show / hide review comments in the diff'],
+  ['Ctrl+S / ⌘S in the diff', 'Save the working copy after editing it'],
+  ['Ctrl+K Ctrl+Alt+S in the diff', 'Stage the changes on the selected lines'],
+  ['Ctrl+K Ctrl+N in the diff', 'Unstage the selected lines (new side on Staged)'],
   ['T', 'Tree / flat list'],
   ['S · W · C · Z', 'Side by side · whitespace · collapse unchanged · word wrap'],
 ];
@@ -98,6 +105,7 @@ export class BranchApp {
     | 'pr'
     | 'sort'
     | 'paneHead'
+    | 'paneComments'
     | 'paneEmpty'
     | 'diffHost'
     | 'overlay'
@@ -127,6 +135,18 @@ export class BranchApp {
   private viewedTimer?: ReturnType<typeof setTimeout>;
   private remote?: RemoteInfo;
   private pr?: PullRequestInfo;
+  /** GitHub's viewed files for the pull request, when synced (see mergeRemoteViewed). */
+  private remoteViewed?: RemoteViewedState;
+  /** The pull request's review comments, by the path they are on. */
+  private threads = new Map<string, ReviewThread[]>();
+  /** Conversations opened or closed by hand; otherwise resolved ones start closed. */
+  private readonly threadOpen = new Map<string, boolean>();
+  private commentsHidden = false;
+  private elsewhereOpen = false;
+  /** Numbers the edits sent to the host (see the file view's editSeq). */
+  private editSeq = 0;
+  /** The handles and paths the diff last showed, to reveal the first change only when they change. */
+  private shownPair = '';
 
   private requestSeq = 0;
   /** Finished diffs by "old|new". */
@@ -215,6 +235,7 @@ export class BranchApp {
         <div class="splitter" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
         <section class="pane" aria-label="File diff">
           <div class="pane-head" hidden></div>
+          <div class="pane-comments" hidden></div>
           <div class="diff-host" hidden><div class="diff"></div><div class="overlay" hidden></div></div>
           <div class="pane-empty"><span class="hsi hsi-diff"></span><p>Select a file to see how it changed. It follows the handles as you drag them.</p></div>
         </section>
@@ -225,6 +246,8 @@ export class BranchApp {
         <table>${SHORTCUTS.map(([k, v]) => `<tr><td><kbd>${escapeHtml(k)}</kbd></td><td>${escapeHtml(v)}</td></tr>`).join('')}</table>
         <p>The left end is where the branch was branched. Click a branch name in the title (or the button at the left end) to go further up the tree.</p>
         <p>Right-click a file or folder for more: copy its path, reveal it, mark it as viewed, or open it on GitHub or GitLab.</p>
+        <p>With the new handle on the working copy you can edit the file in the diff, revert a change with the arrow beside it, or stage it with +. With it on Staged, − unstages a change.</p>
+        <p>A pull request's review comments show under the lines they are on. Files you check as Viewed on GitHub are checked here too, and the other way round.</p>
       </div>
       <div class="toast" hidden></div>`;
     const q = (sel: string) => this.root.querySelector(sel) as HTMLElement;
@@ -245,6 +268,7 @@ export class BranchApp {
       pr: q('.pr-chip'),
       sort: q('select.sort'),
       paneHead: q('.pane-head'),
+      paneComments: q('.pane-comments'),
       paneEmpty: q('.pane-empty'),
       diffHost: q('.diff'),
       overlay: q('.overlay'),
@@ -284,6 +308,7 @@ export class BranchApp {
         viewed: (f) => viewedStatus(this.viewed, f),
         dirViewed: (d) => this.dirViewed(d),
         context: (row) => this.rowContext(row),
+        comments: (f) => this.commentCount(f),
       },
     );
     q('.list-slot').replaceWith(this.list.el);
@@ -318,6 +343,9 @@ export class BranchApp {
       stopIds: () => this.stops.map((s) => s.id),
       viewed: () => toViewedFiles(this.viewed),
       filters: () => this.filters,
+      editable: () => !!this.diff?.isEditable(),
+      zones: () => [...this.root.querySelectorAll('.hs-zone .hs-thread')].map((e) => (e as HTMLElement).dataset.thread),
+      remoteViewed: () => this.remoteViewed,
     };
   }
 
@@ -378,6 +406,15 @@ export class BranchApp {
       case 'menu':
         this.onMenu(msg.action, msg.path, msg.section);
         break;
+      case 'documentChanged':
+        this.onDocumentChanged(msg.path);
+        break;
+      case 'reviewThreads':
+        this.setThreads(msg.threads);
+        break;
+      case 'remoteViewed':
+        this.onRemoteViewed(msg.state);
+        break;
     }
   }
 
@@ -418,6 +455,10 @@ export class BranchApp {
       this.viewed = new Map(Object.entries(p.viewed ?? {}));
       this.viewedVersion++;
       this.pr = undefined;
+      this.remoteViewed = undefined;
+      this.threads.clear();
+      this.threadOpen.clear();
+      this.shownPair = '';
     }
     this.remote = p.remote;
     this.renderPr();
@@ -746,9 +787,13 @@ export class BranchApp {
     btn.setAttribute('aria-pressed', String(on));
     const pct = Math.round((c.viewed / c.total) * 100);
     btn.innerHTML = `<span class="hsi ${on ? 'hsi-eye-closed' : 'hsi-eye'}"></span><span class="viewed-count">${c.viewed.toLocaleString()}/${c.total.toLocaleString()} viewed</span><span class="viewed-bar"><span style="width:${pct}%"></span></span>`;
+    const rv = this.remoteViewed;
+    const synced = rv && this.pr ? (Object.keys(rv.headBlobs).length ? `Synced with the Viewed checkboxes of #${this.pr.number} on GitHub` : `Fetch #${this.pr.number}'s newest commit to sync with its Viewed checkboxes on GitHub`) : '';
+    btn.classList.toggle('synced', !!rv);
     btn.title = [
       `${c.viewed.toLocaleString()} of ${plural(c.total, 'changed file')} marked as viewed`,
       c.changed ? `${plural(c.changed, 'file')} changed since you viewed ${c.changed === 1 ? 'it' : 'them'}` : '',
+      synced,
       `Click to ${on ? 'show' : 'hide'} viewed files (Shift+V)`,
     ]
       .filter(Boolean)
@@ -765,10 +810,168 @@ export class BranchApp {
     return result;
   }
 
-  /** Marks files as viewed or not, then saves and redraws. */
+  /** Marks files as viewed or not, then saves and redraws (and tells GitHub, when synced). */
   private markViewed(files: readonly FileChange[], on: boolean): void {
     if (!setViewed(this.viewed, files, on)) return;
+    const rv = this.remoteViewed;
+    if (rv) {
+      const { mark, unmark } = remoteViewedChanges(files, on, rv);
+      this.sendViewed(mark, unmark, {});
+    }
     this.viewedChanged();
+  }
+
+  private sendViewed(mark: string[], unmark: string[], seen: Record<string, boolean>): void {
+    const rv = this.remoteViewed;
+    if (!rv || (!mark.length && !unmark.length && !Object.keys(seen).length)) return;
+    for (const p of mark) rv.files[p] = 'viewed';
+    for (const p of unmark) rv.files[p] = 'unviewed';
+    this.post({ type: 'syncViewed', mark, unmark, seen });
+  }
+
+  /** GitHub's viewed files arrived: merge them with those here, and send back what GitHub lacks. */
+  private onRemoteViewed(state: RemoteViewedState | undefined): void {
+    this.remoteViewed = state;
+    if (state) {
+      const sync = mergeRemoteViewed(this.viewed, state);
+      this.sendViewed(sync.mark, sync.unmark, sync.seen);
+      if (sync.changed) {
+        this.viewedChanged();
+        return;
+      }
+    }
+    this.renderViewed();
+  }
+
+  // ---- review comments ----
+
+  private setThreads(threads: ReviewThread[]): void {
+    this.threads.clear();
+    for (const t of threads) this.threads.set(t.path, [...(this.threads.get(t.path) ?? []), t]);
+    this.list.refresh();
+    if (this.file) {
+      this.renderPaneHead(this.resolveSides());
+      this.updatePane();
+    }
+  }
+
+  private commentCount(f: FileChange): { total: number; open: number } | undefined {
+    const threads = this.threadsFor(f.path, f.oldPath);
+    return threads.length ? { total: threads.length, open: threads.filter((t) => !t.resolved).length } : undefined;
+  }
+
+  private threadsFor(newPath: string | undefined, oldPath: string | undefined): ReviewThread[] {
+    const a = newPath ? (this.threads.get(newPath) ?? []) : [];
+    const b = oldPath && oldPath !== newPath ? (this.threads.get(oldPath) ?? []) : [];
+    return [...a, ...b];
+  }
+
+  private isThreadOpen(t: ReviewThread): boolean {
+    return this.threadOpen.get(t.id) ?? !t.resolved;
+  }
+
+  private threadNode(t: ReviewThread, moved: boolean | undefined, where?: string): HTMLElement {
+    const node = document.createElement('div');
+    node.className = 'hs-zone-content';
+    node.innerHTML = threadHtml(t, { provider: this.remote?.label ?? 'GitHub', collapsed: !this.isThreadOpen(t), moved, where });
+    return node;
+  }
+
+  /** Puts the file's review comments under their lines, and the rest (outdated, other versions) in a list above the diff. */
+  private renderComments(sides: Sides, newStop: Stop, oldText: string | undefined, newText: string | undefined): void {
+    const diff = this.diff!;
+    const show = this.payload?.showComments !== false && !this.commentsHidden;
+    const threads = show ? this.threadsFor(sides.newPath, sides.oldPath) : [];
+    if (!threads.length) {
+      diff.setZones([]);
+      this.renderElsewhere([]);
+      return;
+    }
+    const head = this.pr?.headSha;
+    const atHead = !!head && (newStop.kind === 'commit' ? (newStop.sha ?? newStop.id) === head : this.payload?.branch.sha === head);
+    const placement = placeThreads(threads, { oldPath: sides.oldPath, newPath: sides.newPath, oldText, newText, atHead, showOld: this.options.renderSideBySide });
+    diff.setZones(placement.placed.map((p) => ({ side: p.side, afterLine: p.afterLine, node: this.threadNode(p.thread, p.moved) })));
+    this.renderElsewhere(placement.elsewhere);
+  }
+
+  private renderElsewhere(threads: ReviewThread[]): void {
+    const el = this.el.paneComments;
+    el.hidden = !threads.length;
+    if (!threads.length) {
+      el.innerHTML = '';
+      return;
+    }
+    const where = (t: ReviewThread) =>
+      t.onFile ? 'on the file' : `${t.side === 'old' ? 'old ' : ''}line ${(t.line ?? t.originalLine ?? 0).toLocaleString()}${t.outdated ? ' of an older version' : ''}`;
+    const open = this.elsewhereOpen;
+    el.innerHTML = `<button class="pane-comments-head" data-cmd="toggleElsewhere" aria-expanded="${open}" title="Review comments on lines these versions don't have, e.g. outdated ones">
+        <span class="hsi ${open ? 'hsi-chevron-down' : 'hsi-chevron-right'}"></span><span class="hsi hsi-comment-discussion"></span>
+        ${threads.length === 1 ? '1 comment' : `${threads.length.toLocaleString()} comments`} not on these lines
+      </button>
+      <div class="pane-comments-list"${open ? '' : ' hidden'}></div>`;
+    const list = el.querySelector('.pane-comments-list')!;
+    for (const t of threads) list.appendChild(this.threadNode(t, undefined, where(t)));
+  }
+
+  private toggleThread(el: HTMLElement): void {
+    const box = el.closest<HTMLElement>('.hs-thread');
+    const id = box?.dataset.thread;
+    if (!box || !id) return;
+    const t = [...this.threads.values()].flat().find((x) => x.id === id);
+    const open = t ? !this.isThreadOpen(t) : box.classList.contains('collapsed');
+    this.threadOpen.set(id, open);
+    box.classList.toggle('collapsed', !open);
+    const chevron = box.querySelector('.hs-thread-head .hsi');
+    if (chevron) chevron.className = `hsi ${open ? 'hsi-chevron-down' : 'hsi-chevron-right'}`;
+  }
+
+  // ---- editing and staging the working copy ----
+
+  /** The new side is the working copy of a file that is there: it can be typed in, and its changes reverted. */
+  private canEdit(sides: Sides, oldStop: Stop, newStop: Stop): boolean {
+    return !!this.payload?.editable && newStop.kind === 'working' && oldStop.id !== newStop.id && !!sides.newPath && sides.entry?.status !== 'D';
+  }
+
+  private stageMode(sides: Sides, oldStop: Stop, newStop: Stop): StageMode {
+    if (!this.payload?.canStage || oldStop.id === newStop.id || !this.stagePath(sides)) return undefined;
+    return newStop.kind === 'working' ? 'stage' : newStop.kind === 'staged' ? 'unstage' : undefined;
+  }
+
+  /** The path to stage: the new side's, or the old one's for a deletion. */
+  private stagePath(sides: Sides): string | undefined {
+    return sides.newPath ?? sides.entry?.path;
+  }
+
+  private paneEdit(): { sides: Sides; path: string } | undefined {
+    const { oldStop, newStop } = this.ordered();
+    if (!this.file || !oldStop || !newStop) return undefined;
+    const sides = this.resolveSides();
+    return sides.newPath && this.canEdit(sides, oldStop, newStop) ? { sides, path: sides.newPath } : undefined;
+  }
+
+  private onEdit(edits: TextEdit[]): void {
+    const e = this.paneEdit();
+    if (e && edits.length) this.post({ type: 'editWorking', path: e.path, seq: ++this.editSeq, edits });
+  }
+
+  private save(): void {
+    const e = this.paneEdit();
+    if (e) this.post({ type: 'saveWorking', path: e.path });
+  }
+
+  private stage(unstage: boolean, ranges?: LineRange[]): void {
+    const { oldStop, newStop } = this.ordered();
+    if (!this.file || !oldStop || !newStop) return;
+    const sides = this.resolveSides();
+    const p = this.stagePath(sides);
+    if (p && this.stageMode(sides, oldStop, newStop) === (unstage ? 'unstage' : 'stage')) this.post({ type: 'stage', path: p, unstage, ranges });
+  }
+
+  /** A file's document changed in VS Code: show its working copy as it is now. */
+  private onDocumentChanged(p: string): void {
+    this.content.delete(`${WORKING_ID}\0${p}`);
+    const { newStop } = this.ordered();
+    if (newStop?.kind === 'working' && this.file && this.resolveSides().newPath === p) this.updatePane();
   }
 
   private viewedChanged(): void {
@@ -841,6 +1044,8 @@ export class BranchApp {
       case 'markAllNotViewed':
         if (this.viewed.size) {
           this.viewed.clear();
+          const rv = this.remoteViewed;
+          if (rv) this.sendViewed([], Object.keys(rv.files).filter((f) => rv.files[f] === 'viewed'), {});
           this.viewedChanged();
         }
         break;
@@ -958,7 +1163,11 @@ export class BranchApp {
   }
 
   private ensureDiff(): DiffView {
-    this.diff ??= new DiffView(this.el.diffHost, this.el.overlay, this.options, (s) => this.renderPaneStats(s));
+    this.diff ??= new DiffView(this.el.diffHost, this.el.overlay, this.options, (s) => this.renderPaneStats(s), {
+      onEdit: (edits) => this.onEdit(edits),
+      onSave: () => this.save(),
+      onStage: (unstage, ranges) => this.stage(unstage, ranges),
+    });
     return this.diff;
   }
 
@@ -978,19 +1187,34 @@ export class BranchApp {
     const diff = this.ensureDiff();
     if (this.paneKey !== file.path) {
       this.paneKey = file.path;
+      this.shownPair = '';
       diff.clear();
       const name = basename(sides.newPath ?? sides.oldPath ?? file.path);
       diff.setFile(name, resolveLanguage(monaco, '', name));
     }
+    const editable = this.canEdit(sides, oldStop, newStop);
+    diff.setStaging(this.stageMode(sides, oldStop, newStop));
+    const oldId = `${oldStop.id}\0${sides.oldPath ?? ''}`;
+    const newId = `${newStop.id}\0${sides.newPath ?? ''}`;
     const token = ++this.paneToken;
     void Promise.all([this.getContent(oldStop.id, sides.oldPath), this.getContent(newStop.id, sides.newPath)]).then(([o, n]) => {
       if (token !== this.paneToken) return;
       if (o.missing && n.missing) {
         this.el.overlay.textContent = `${basename(file.path)} doesn't exist at either of these revisions.`;
         this.el.overlay.hidden = false;
+        diff.setZones([]);
+        this.renderElsewhere([]);
         return;
       }
-      diff.show({ id: `${oldStop.id}\0${sides.oldPath ?? ''}`, result: o }, { id: `${newStop.id}\0${sides.newPath ?? ''}`, result: n }, 'first');
+      // Text read before the host applied everything typed here would undo the newest typing.
+      const typed = n.editSeq !== undefined && n.editSeq < this.editSeq ? diff.textOf(newId) : undefined;
+      if (typed !== undefined) n = { ...n, text: typed };
+      // Reveal the first change for new handles or another file, not when the same diff updates.
+      const pair = `${oldId}\0${newId}`;
+      const reveal = pair !== this.shownPair ? 'first' : undefined;
+      this.shownPair = pair;
+      diff.show({ id: oldId, result: o }, { id: newId, result: n }, reveal, editable);
+      this.renderComments(sides, newStop, o.text, n.text);
     });
   }
 
@@ -1018,6 +1242,8 @@ export class BranchApp {
       </div>
       <div class="pane-tools">
         ${track}
+        ${this.commentsToggleHtml(sides)}
+        ${this.editToolsHtml(sides)}
         ${this.viewedCheckHtml(e)}
         <button data-cmd="prevTouch" title="Previous commit that changed this file ( { )" ${this.touchTarget(-1) === undefined ? 'disabled' : ''}><span class="hsi hsi-chevron-left"></span></button>
         <button data-cmd="nextTouch" title="Next commit that changed this file ( } )" ${this.touchTarget(1) === undefined ? 'disabled' : ''}><span class="hsi hsi-chevron-right"></span></button>
@@ -1031,6 +1257,31 @@ export class BranchApp {
         <button data-cmd="openFile" title="Open the file as it is on the new side"><span class="hsi hsi-file"></span></button>
         <button data-cmd="closeFile" title="Close"><span class="hsi hsi-close"></span></button>
       </div>`;
+  }
+
+  private commentsToggleHtml(sides: Sides): string {
+    const threads = this.payload?.showComments !== false ? this.threadsFor(sides.newPath, sides.oldPath) : [];
+    if (!threads.length) return '';
+    const on = !this.commentsHidden;
+    const what = threads.length === 1 ? '1 review comment' : `${threads.length.toLocaleString()} review comments`;
+    return `<button class="comments-toggle${on ? ' on' : ''}" data-cmd="toggleComments" aria-pressed="${on}" title="${what} on this file. Click to ${on ? 'hide' : 'show'} them (M)"><span class="hsi hsi-comment-discussion"></span>${threads.length.toLocaleString()}</button><span class="sep"></span>`;
+  }
+
+  private editToolsHtml(sides: Sides): string {
+    const { oldStop, newStop } = this.ordered();
+    if (!oldStop || !newStop) return '';
+    const parts: string[] = [];
+    if (this.canEdit(sides, oldStop, newStop)) {
+      parts.push(
+        '<span class="hsi hsi-edit side-edit" title="The working copy: type in the diff, or revert a change with the arrow beside it"></span>',
+        '<button data-cmd="revertAll" title="Revert every change: make the working copy the same as the old side. Undo with Ctrl+Z."><span class="hsi hsi-discard"></span></button>',
+        '<button data-cmd="save" title="Save the working copy (Ctrl+S)"><span class="hsi hsi-save"></span></button>',
+      );
+    }
+    const stage = this.stageMode(sides, oldStop, newStop);
+    if (stage === 'stage') parts.push(`<button data-cmd="stageAll" title="Stage all of the working copy's changes to this file"><span class="hsi hsi-add"></span></button>`);
+    if (stage === 'unstage') parts.push(`<button data-cmd="unstageAll" title="Unstage all of this file's staged changes"><span class="hsi hsi-remove"></span></button>`);
+    return parts.length ? `${parts.join('')}<span class="sep"></span>` : '';
   }
 
   private viewedCheckHtml(e: FileChange | undefined): string {
@@ -1362,6 +1613,26 @@ export class BranchApp {
         if (e) this.toggleViewed(e, true);
         break;
       }
+      case 'revertAll':
+        if (this.diff?.isEditable() && !this.diff.revertAll()) this.toast('Nothing to revert: the working copy is the same as the old side.');
+        break;
+      case 'save':
+        this.save();
+        break;
+      case 'stageAll':
+        this.stage(false);
+        break;
+      case 'unstageAll':
+        this.stage(true);
+        break;
+      case 'toggleComments':
+        this.commentsHidden = !this.commentsHidden;
+        if (this.file) this.updatePane();
+        break;
+      case 'toggleElsewhere':
+        this.elsewhereOpen = !this.elsewhereOpen;
+        if (this.file) this.updatePane();
+        break;
       case 'openPr':
         if (this.pr) this.post({ type: 'openUrl', url: this.pr.url });
         break;
@@ -1398,8 +1669,11 @@ export class BranchApp {
       if (p && Number(level) !== p.level) this.setLevel(Number(level));
       return;
     }
-    const cmd = target.closest<HTMLElement>('[data-cmd]')?.dataset.cmd;
-    if (cmd) this.run(cmd);
+    const el = target.closest<HTMLElement>('[data-cmd]');
+    const cmd = el?.dataset.cmd;
+    if (cmd === 'openUrl') this.post({ type: 'openUrl', url: el!.dataset.url ?? '' });
+    else if (cmd === 'toggleThread') this.toggleThread(el!);
+    else if (cmd) this.run(cmd);
   }
 
   private onKey(e: KeyboardEvent): void {
@@ -1463,6 +1737,9 @@ export class BranchApp {
         break;
       case 'V':
         this.run('toggleHideViewed');
+        break;
+      case 'm':
+        if (this.file) this.run('toggleComments');
         break;
       case 'o':
         this.run('openDiff');

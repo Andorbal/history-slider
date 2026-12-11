@@ -1,5 +1,5 @@
 /** Pure logic for marking files as viewed in the branch view. No DOM access. */
-import type { FileChange, ViewedFiles } from '../src/shared/branchProtocol';
+import type { FileChange, RemoteViewedState, ViewedFiles } from '../src/shared/branchProtocol';
 import type { DirNode } from './fileFilter';
 
 /**
@@ -76,4 +76,77 @@ export function nodeFiles(node: DirNode): FileChange[] {
   const out: FileChange[] = [...node.files];
   for (const d of node.dirs) out.push(...nodeFiles(d));
   return out;
+}
+
+// ---- syncing with GitHub ----
+
+export interface ViewedSync {
+  /** Files to mark as viewed on GitHub, and not viewed. */
+  mark: string[];
+  unmark: string[];
+  /** What GitHub said for the files whose state was taken from it, to remember as synced. */
+  seen: Record<string, boolean>;
+  /** The files marked here changed. */
+  changed: boolean;
+}
+
+/**
+ * Merges the files marked as viewed on GitHub with those marked here
+ * (changing `local`), and says what to send back. Whichever side changed since
+ * the last sync wins: a file viewed on GitHub is marked here at the pull
+ * request's head version; one viewed here at that version is marked on
+ * GitHub. Nothing is sent without knowing that version (the head commit
+ * hasn't been fetched).
+ */
+export function mergeRemoteViewed(local: Map<string, string>, state: RemoteViewedState): ViewedSync {
+  const out: ViewedSync = { mark: [], unmark: [], seen: {}, changed: false };
+  for (const [path, remote] of Object.entries(state.files)) {
+    const onRemote = remote === 'viewed';
+    const last = state.synced[path];
+    const head = state.headBlobs[path];
+    const mine = local.get(path);
+    const mineAtHead = head !== undefined && mine === head;
+    if (last === undefined || last !== onRemote) {
+      // Changed on GitHub since the last sync, or never synced: take GitHub's state.
+      if (onRemote) {
+        if (head === undefined) continue; // can't tell which version; try again once it's fetched
+        if (mine !== head) {
+          local.set(path, head);
+          out.changed = true;
+        }
+      } else if (last === true && remote === 'unviewed') {
+        // Unchecked on GitHub. (Dismissed means it changed since: keep it, it shows as changed here.)
+        if (local.delete(path)) out.changed = true;
+      } else if (last === undefined && mineAtHead) {
+        out.mark.push(path);
+        continue;
+      }
+      out.seen[path] = onRemote;
+    } else if (head !== undefined) {
+      // Same as at the last sync on GitHub: what was done here since wins.
+      if (mineAtHead && !onRemote) out.mark.push(path);
+      else if (onRemote && mine === undefined) out.unmark.push(path);
+    }
+  }
+  return out;
+}
+
+/**
+ * What to send to GitHub after marking files here: a file goes to GitHub as
+ * viewed only when the version marked is the pull request's head version.
+ */
+export function remoteViewedChanges(files: readonly FileChange[], on: boolean, state: RemoteViewedState): { mark: string[]; unmark: string[] } {
+  const mark: string[] = [];
+  const unmark: string[] = [];
+  for (const f of files) {
+    const remote = state.files[f.path];
+    if (remote === undefined) continue;
+    if (on) {
+      const head = state.headBlobs[f.path];
+      if (remote !== 'viewed' && head !== undefined && viewedFingerprint(f) === head) mark.push(f.path);
+    } else if (remote === 'viewed') {
+      unmark.push(f.path);
+    }
+  }
+  return { mark, unmark };
 }

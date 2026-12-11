@@ -43,6 +43,7 @@ When the slider opens, one handle sits on the **latest commit** and the other on
 - **Walk the history one commit at a time**: `[` and `]` (or Shift+←/→) move both handles together, keeping the gap between them.
 - **Live working copy.** Edits you make to the file, saved or not, show up in the diff as you type.
 - **Edit the working copy in the diff.** When the new side is the working copy, type right into it. Hover a change and click the arrow beside it (**Revert Block**) to put it back the way the old side has it, or select some lines and revert just those; the toolbar's revert button does every change at once. The old side can be any commit, so this also restores code from further back. Edits go to the file in VS Code like any other edit: unsaved until you press **Ctrl+S** (**⌘S**) in the diff or save the file, and undoable. Turn it off with `historySlider.editWorkingCopy`.
+- **Stage changes from the diff.** When the new side is the working copy, hover a change and click **+** (**Stage Block**) to stage just that change, or select some lines and stage those (also right-click → **Stage Selected Ranges**, or Ctrl+K Ctrl+Alt+S). The toolbar's + stages the whole file. With the new side on **Staged**, the **−** beside a change unstages it (Ctrl+K Ctrl+N for the selected lines). It works like the gutter in VS Code's own diff editor, with unsaved edits staged as they are, and the slider gains or loses its **Staged** stop to match.
 - **Follows renames.** History continues through `git mv`, and the old side shows the file under its old name.
 - **Refreshes itself** when you commit, check out, or stage, even from a terminal.
 - **Open in VS Code's own diff editor** (toolbar button or `O`) to get full language features on the same comparison.
@@ -65,6 +66,8 @@ When the slider opens, one handle sits on the **latest commit** and the other on
 | `R` | Reset to latest commit ↔ working copy |
 | `O` | Open this comparison in the VS Code diff editor |
 | Ctrl+S / ⌘S in the diff | Save the working copy after editing it |
+| Ctrl+K Ctrl+Alt+S in the diff | Stage the changes on the selected lines |
+| Ctrl+K Ctrl+N in the diff | Unstage the selected lines (new side on **Staged**) |
 | `?` | Show the shortcuts |
 
 Clicking the **OLD** or **NEW** label under the timeline focuses that handle.
@@ -101,6 +104,8 @@ Click a file (or move through them with the arrow keys, or `,` and `.`) to see i
 
 To look at a file on its own, use **Open in a new History Slider** (on the row, in the pane, `H`, Shift+Enter, or double-click). It opens the file's usual History Slider beside the branch view, starting on the same two points (the newest commits at or before each handle that changed the file), and the two panels don't affect each other after that. **Open in the VS Code diff editor** (`O`) is there too.
 
+**On the checked-out branch, the working copy can be edited in the diff** just like in a file's History Slider: type into it, revert or stage a change from beside it, and save with Ctrl+S (⌘S). Edits you make in an editor show up in the diff as you type.
+
 ![The new handle is on the working copy: the list includes an untracked notes.txt, and historyPanel.ts shows the line just added to it on disk](media/demo/branch-working-copy.png)
 
 ### Reviewing a branch
@@ -115,8 +120,10 @@ To look at a file on its own, use **Open in a new History Slider** (on the row, 
 When the branch is pushed to GitHub or GitLab, History Slider adds some shortcuts to it. None of it is needed for anything else to work.
 
 - **The pull request (or merge request)** for the branch shows in the title, with its number, title and whether it is a draft, merged or closed. Click it to open it in the browser. The branch it merges into gets a pull request icon in the title, so you can compare from there in one click.
+- **Review comments beside the code.** The pull request's (or merge request's) review comments show under the lines they were left on, in the diff beside the list, with who wrote them, when, the replies, and whether they're resolved or outdated. Resolved threads start folded; click a thread's heading to fold or unfold it. A GitHub comment remembers its line's text, so it follows that line when later commits move it. Comments on lines that the versions you're comparing don't have (an old side that isn't showing, a line that has since changed) are listed above the diff instead. Files with comments show a count in the list. `M` (or the button above the diff) hides and shows them, and `historySlider.showReviewComments` turns them off.
+- **Viewed files stay in step with GitHub.** When you're signed in (below) and the pull request is open, marking a file as viewed in History Slider ticks its **Viewed** box on GitHub, and the other way around: files you've viewed in the browser are marked when the branch view looks up the pull request. GitHub counts a file as viewed until the pull request changes it again, so History Slider only takes those it can tell are the version you'd see. `historySlider.syncViewedWithGitHub` turns this off. GitLab has no such box, so there what you've viewed stays in VS Code.
 - **Right-click a file** for **Open in Pull Request** (straight to that file in the pull request's changes), **Open on GitHub** / **Open on GitLab** (the file as it is on the new side, or the old side for a deleted file), and **Copy Permalink**. The working copy and staged changes aren't on the remote, so their links use the branch's newest commit. If that commit isn't pushed yet, you're told the link won't work until it is.
-- Public repositories need no sign-in. For private ones, run **History Slider: Sign In to GitHub for Pull Requests** (it uses the GitHub account VS Code signs in to), or **History Slider: Set GitLab Access Token** with a token that has the `read_api` scope (it's kept in VS Code's secret storage). Self-hosted GitLab works when its host name contains `gitlab` or is listed in `historySlider.gitlabHosts`; GitHub Enterprise Server hosts go in `historySlider.githubEnterpriseHosts`. Turn the lookup off with `historySlider.lookUpPullRequests`.
+- Public repositories need no sign-in. For private ones, and to sync viewed files with GitHub, run **History Slider: Sign In to GitHub for Pull Requests** (it uses the GitHub account VS Code signs in to), or **History Slider: Set GitLab Access Token** with a token that has the `read_api` scope (it's kept in VS Code's secret storage). Self-hosted GitLab works when its host name contains `gitlab` or is listed in `historySlider.gitlabHosts`; GitHub Enterprise Server hosts go in `historySlider.githubEnterpriseHosts`. Turn the lookup off with `historySlider.lookUpPullRequests`.
 
 ## Settings
 
@@ -132,9 +139,11 @@ When the branch is pushed to GitHub or GitLab, History Slider adds some shortcut
 | `historySlider.hideUnchangedRegions` | `false` | Collapse unchanged regions (also a toolbar toggle) |
 | `historySlider.wordWrap` | `false` | Wrap long lines (also a toolbar toggle) |
 | `historySlider.contentChangesOnly` | `true` | Hide commits that only rename the file, change its mode or convert its line endings (also the **Content changes only** checkbox) |
-| `historySlider.editWorkingCopy` | `true` | Edit the working copy in a file's diff, with buttons to revert changes |
+| `historySlider.editWorkingCopy` | `true` | Edit the working copy in the diff (a file's, and the branch view's on the checked-out branch), with buttons to revert changes |
 | `historySlider.showEditorTitleButton` | `true` | Show the button in the editor title bar |
 | `historySlider.lookUpPullRequests` | `true` | Find the branch's pull request (GitHub) or merge request (GitLab) in the branch view |
+| `historySlider.showReviewComments` | `true` | Show the pull request's review comments in the branch view's diff |
+| `historySlider.syncViewedWithGitHub` | `true` | Keep files marked as viewed in step with the pull request's **Viewed** boxes on GitHub (needs sign-in) |
 | `historySlider.gitlabHosts` | `[]` | Self-hosted GitLab hosts whose name doesn't contain `gitlab` |
 | `historySlider.githubEnterpriseHosts` | `[]` | GitHub Enterprise Server hosts |
 
@@ -145,13 +154,13 @@ When the branch is pushed to GitHub or GitLab, History Slider adds some shortcut
 
 ## Limitations
 
-- Only the working copy can be edited in a file's diff, and only without language features (completion, go to definition...). Use **Open in VS Code diff editor** for those. The branch view's diff is read-only.
+- Only the working copy can be edited in a file's diff, and only without language features (completion, go to definition...). Use **Open in VS Code diff editor** for those. In the branch view, only the checked-out branch's working copy can be edited.
 - Syntax highlighting comes from the Monaco editor's built-in grammars. It follows your theme's editor and diff colors, but token colors can differ slightly from your editor's.
 - Binary files, and revisions over `historySlider.maxFileSizeMB`, show a message instead of a diff.
 - Merge commits are compared against their first parent.
 - The branch view finds a branch's base from the other branches (local and remote) that share its history. When two branches have both moved on since they split, git can't tell which one was branched from the other; History Slider uses the branch's reflog (where it pointed when it was created) to tell, so a branch stacked on yours isn't mistaken for its base. If the reflog has expired or the branch was rebased, a wrong guess shows up as an extra level in the title, which you can step past. The repository's default branch (what `origin/HEAD` points at, or `main`/`master`) has no base and shows its history.
-- In the branch view, the working copy is read from disk, so unsaved edits show up once they are saved.
-- Viewed files are kept in VS Code, not on GitHub or GitLab, so they don't sync with what you've marked as viewed in the browser.
+- Viewed files sync with GitHub only when you're signed in and the pull request is open. GitLab has no **Viewed** box to sync with. Review comments can be read but not written or resolved: use **Open in Pull Request** for that.
+- Staging a few selected lines out of a larger change follows the same rules as VS Code's diff editor, so a change whose old and new lines don't line up one for one may stage more of it than the lines you selected.
 
 ## Installing
 

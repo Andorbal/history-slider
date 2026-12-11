@@ -1,5 +1,8 @@
 import * as monaco from 'monaco-editor/editor/editor.api';
-import type { ContentResult, DiffOptions, TextEdit } from '../src/shared/protocol';
+import { StandaloneServices } from 'monaco-editor/editor/standalone/browser/standaloneServices';
+import { MenuId, MenuRegistry } from 'monaco-editor/platform/actions/common/actions';
+import { ContextKeyExpr, IContextKeyService } from 'monaco-editor/platform/contextkey/common/contextkey';
+import type { ContentResult, DiffOptions, LineRange, TextEdit } from '../src/shared/protocol';
 import { applyTheme, editorFont, onThemeChange } from './theme';
 
 export interface Side {
@@ -21,6 +24,60 @@ export interface DiffHooks {
   onEdit?(edits: TextEdit[]): void;
   /** Ctrl+S / Cmd+S in the diff. */
   onSave?(): void;
+  /** Stage (or unstage) the changes on these lines of the new side (see `setStaging`). */
+  onStage?(unstage: boolean, ranges: LineRange[]): void;
+}
+
+/** What the new side's changes can do in git: be staged (working copy), unstaged (staged version), or neither. */
+export type StageMode = 'stage' | 'unstage' | undefined;
+
+/** Something shown between the lines of one side, e.g. a review comment. */
+export interface Zone {
+  side: 'old' | 'new';
+  /** The line it goes below (0 for above the first line). */
+  afterLine: number;
+  node: HTMLElement;
+}
+
+/** A webview has one diff view; the gutter's Stage / Unstage buttons go to it. */
+let activeView: DiffView | undefined;
+let stageModeKey: { set(value: string): void } | undefined;
+
+interface GutterArg {
+  mapping?: { modified?: { startLineNumber: number; endLineNumberExclusive: number } };
+}
+
+/**
+ * Adds Stage / Unstage to the diff editor's gutter toolbar (beside Revert),
+ * the way VS Code shows them for a file's unstaged and staged changes. They
+ * show when the context key historySlider.stageMode says which applies.
+ */
+function registerStaging(): void {
+  if (stageModeKey) return;
+  try {
+    stageModeKey = StandaloneServices.get<{ createKey(key: string, value: string): { set(value: string): void } }>(IContextKeyService).createKey(
+      'historySlider.stageMode',
+      '',
+    );
+    for (const [mode, title, selectionTitle, icon] of [
+      ['stage', 'Stage Block', 'Stage Selection', 'add'],
+      ['unstage', 'Unstage Block', 'Unstage Selection', 'remove'],
+    ] as const) {
+      const id = `historySlider.${mode}Block`;
+      monaco.editor.registerCommand(id, (_accessor, arg?: GutterArg) => {
+        const m = arg?.mapping?.modified;
+        // An empty range is a deletion just above that line.
+        if (m) activeView?.stage(mode === 'unstage', [{ start: m.startLineNumber, end: Math.max(m.startLineNumber, m.endLineNumberExclusive - 1) }]);
+        else activeView?.stageSelection(mode === 'unstage');
+      });
+      const when = ContextKeyExpr.deserialize(`historySlider.stageMode == '${mode}'`);
+      MenuRegistry.appendMenuItem(MenuId.DiffEditorHunkToolbar, { command: { id, title, icon: { id: icon } }, when, order: 6, group: 'primary' });
+      MenuRegistry.appendMenuItem(MenuId.DiffEditorSelectionToolbar, { command: { id, title: selectionTitle, icon: { id: icon } }, when, order: 6, group: 'primary' });
+    }
+  } catch (err) {
+    // Monaco's internals moved: the toolbar and context menu still stage.
+    console.warn('History Slider: no Stage buttons in the diff gutter', err);
+  }
 }
 
 const MAX_MODELS = 24;
@@ -63,6 +120,11 @@ export class DiffView {
   private afterDiff?: { viewState?: monaco.editor.ICodeEditorViewState | null; reveal?: Reveal };
   private language = 'plaintext';
   private fileName = 'file';
+  private stageMode: StageMode;
+  private zones: Zone[] = [];
+  private zoneIds: { editor: monaco.editor.ICodeEditor; id: string; observer: ResizeObserver }[] = [];
+  /** What the zones in place show, so the same ones aren't rebuilt on every update (e.g. while typing). */
+  private placedKey = '';
 
   constructor(
     host: HTMLElement,
@@ -112,6 +174,23 @@ export class DiffView {
       );
     });
     modifiedEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => this.hooks.onSave?.());
+    activeView = this;
+    registerStaging();
+    for (const [mode, label, key] of [
+      ['stage', 'Stage Selected Ranges', monaco.KeyCode.KeyS],
+      ['unstage', 'Unstage Selected Ranges', monaco.KeyCode.KeyN],
+    ] as const) {
+      modifiedEditor.addAction({
+        id: `historySlider.${mode}SelectedRanges`,
+        label,
+        precondition: `historySlider.stageMode == '${mode}'`,
+        contextMenuGroupId: '1_modification',
+        contextMenuOrder: 0,
+        // VS Code's own keys for these: Ctrl+K Ctrl+Alt+S / Ctrl+K Ctrl+N.
+        keybindings: [monaco.KeyMod.chord(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, monaco.KeyMod.CtrlCmd | (mode === 'stage' ? monaco.KeyMod.Alt : 0) | key)],
+        run: () => this.stageSelection(mode === 'unstage'),
+      });
+    }
     onThemeChange(() => {
       applyTheme(monaco);
       this.editor.updateOptions(editorFont());
@@ -158,6 +237,83 @@ export class DiffView {
     return this.editable;
   }
 
+  /** Whether the new side's changes can be staged or unstaged from the diff (gutter buttons and context menu). */
+  setStaging(mode: StageMode): void {
+    this.stageMode = mode;
+    stageModeKey?.set(mode ?? '');
+  }
+
+  stage(unstage: boolean, ranges: LineRange[]): void {
+    if (this.stageMode === (unstage ? 'unstage' : 'stage')) this.hooks.onStage?.(unstage, ranges);
+  }
+
+  /** Stages (or unstages) the changes on the selected lines, or on the cursor's line. */
+  stageSelection(unstage: boolean): void {
+    const selections = this.editor.getModifiedEditor().getSelections() ?? [];
+    const ranges = selections.map((s) => ({
+      start: s.startLineNumber,
+      // A selection ending at the start of a line doesn't include that line.
+      end: s.endColumn === 1 && s.endLineNumber > s.startLineNumber ? s.endLineNumber - 1 : s.endLineNumber,
+    }));
+    if (ranges.length) this.stage(unstage, ranges);
+  }
+
+  /**
+   * Shows nodes between lines (review comments), replacing those shown before.
+   * They're placed again whenever the models change.
+   */
+  setZones(zones: Zone[]): void {
+    this.zones = zones;
+    if (!this.pending) this.placeZones();
+  }
+
+  private clearZones(): void {
+    for (const z of this.zoneIds) {
+      z.observer.disconnect();
+      z.editor.changeViewZones((a) => a.removeZone(z.id));
+    }
+    this.zoneIds = [];
+    this.placedKey = '';
+  }
+
+  private placeZones(): void {
+    const model = this.editor.getModel();
+    const key = this.zones.map((z) => `${z.side}:${z.afterLine}:${z.node.innerHTML}`).join('\0');
+    if (key === this.placedKey && this.zoneIds.length === this.zones.length) return;
+    this.clearZones();
+    if (!model || model.modified === this.empty[1]) return;
+    this.placedKey = key;
+    for (const zone of this.zones) {
+      const editor = zone.side === 'old' ? this.editor.getOriginalEditor() : this.editor.getModifiedEditor();
+      const lines = editor.getModel()?.getLineCount() ?? 0;
+      const holder = document.createElement('div');
+      holder.className = 'hs-zone';
+      holder.appendChild(zone.node);
+      // Monaco captures the pointer on mouse down, which would send the click
+      // to its own element: keep it out, so links, buttons and text selection work.
+      for (const type of ['pointerdown', 'mousedown'] as const) holder.addEventListener(type, (e) => e.stopPropagation());
+      const spec: monaco.editor.IViewZone = {
+        afterLineNumber: Math.min(Math.max(0, zone.afterLine), lines),
+        heightInPx: 40,
+        domNode: holder,
+        // Let clicks reach the comment's links and buttons.
+        suppressMouseDown: true,
+      };
+      let id = '';
+      editor.changeViewZones((a) => (id = a.addZone(spec)));
+      // The node's height depends on the editor's width: follow it.
+      const observer = new ResizeObserver(() => {
+        const height = Math.ceil(zone.node.getBoundingClientRect().height) + 8;
+        if (height > 8 && height !== spec.heightInPx) {
+          spec.heightInPx = height;
+          editor.changeViewZones((a) => a.layoutZone(id));
+        }
+      });
+      observer.observe(zone.node);
+      this.zoneIds.push({ editor, id, observer });
+    }
+  }
+
   /** Makes the new side the same as the old side, as one edit the user can undo. */
   revertAll(): boolean {
     const model = this.editor.getModel();
@@ -190,6 +346,8 @@ export class DiffView {
   clear(): void {
     this.pending = undefined;
     this.afterDiff = undefined;
+    this.zones = [];
+    this.clearZones();
     this.setEditable(false);
     this.editor.setModel({ original: this.empty[0], modified: this.empty[1] });
     for (const m of this.models.values()) disposeLater(m);
@@ -238,6 +396,7 @@ export class DiffView {
       this.overlay.textContent = problem;
       this.overlay.hidden = false;
       this.setEditable(false);
+      this.clearZones();
       this.editor.setModel({ original: this.empty[0], modified: this.empty[1] });
       this.onStats(undefined);
       return;
@@ -251,6 +410,7 @@ export class DiffView {
     this.setEditable(p.editable && p.old.id !== p.new.id);
     const current = this.editor.getModel();
     if (current?.original === original && current.modified === modified) {
+      this.placeZones();
       if (p.reveal) this.reveal(p.reveal);
       // Nothing to recompute unless the text changed (then onDidUpdateDiff follows), so
       // report the current result straight away.
@@ -260,7 +420,9 @@ export class DiffView {
     const editor = this.editor.getModifiedEditor();
     const hadModel = !!current && current.modified !== this.empty[1];
     const viewState = hadModel ? editor.saveViewState() : null;
+    this.clearZones();
     this.editor.setModel({ original, modified });
+    this.placeZones();
     if (viewState) editor.restoreViewState(viewState);
     // Restore again once the diff (and its padding for removed lines) is in place.
     this.afterDiff = { viewState, reveal: p.reveal };
