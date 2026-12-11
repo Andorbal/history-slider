@@ -9,9 +9,10 @@
 | `src/fileHistory.ts`, `src/git.ts` | Git access (`git log --follow`, a long-lived `git cat-file --batch`). No `vscode` imports, so they are tested against real repositories |
 | `src/branchPanel.ts` | One webview panel per repository for the branch view: picks the branch, opens files in the diff editor or their own History Slider, refreshes on repository changes |
 | `src/branchHistory.ts`, `src/branchGit.ts` | The branch view's git access, also without `vscode`: where a branch was branched (and where that branch was, for stacked branches), the commits along it, what changed in the whole repository between two points and how each file changed (pure rename, whitespace only, mode only...). Diffs against the working tree use a throwaway copy of the index with untracked files added as intent-to-add, so they count and pair up as renames without touching the real index |
-| `src/shared/branchProtocol.ts` | Messages between the extension and the branch view |
+| `src/remote.ts` | GitHub and GitLab, also without `vscode`: which hosting service a remote URL points at, links to files and to a file in a pull request (GitHub anchors each file with the SHA-256 of its path, GitLab with the SHA-1), and finding a branch's pull request or merge request through their REST APIs |
+| `src/shared/branchProtocol.ts` | Messages between the extension and the branch view, and what each row of the file list hands VS Code's context menu (`data-vscode-context`, whose keys the `webview/context` menu's `when` clauses use) |
 | `src/shared/protocol.ts` | Messages between the extension and the webview |
-| `webview/` | The panel UI: `slider.ts` (timeline and handles), `sliderModel.ts` (pure layout/selection logic), `diffView.ts` (Monaco diff editor), `card.ts` (commit popup), `app.ts` (wiring). The branch view adds `branchApp.ts` (its wiring), `fileList.ts` (the virtualized file tree) and `fileFilter.ts` (pure filtering, globs and tree building); `main.ts` starts one or the other from the page's `data-view` |
+| `webview/` | The panel UI: `slider.ts` (timeline and handles), `sliderModel.ts` (pure layout/selection logic), `diffView.ts` (Monaco diff editor), `card.ts` (commit popup), `app.ts` (wiring). The branch view adds `branchApp.ts` (its wiring), `fileList.ts` (the virtualized file tree), `fileFilter.ts` (pure filtering, globs and tree building) and `review.ts` (pure logic for files marked as viewed); `main.ts` starts one or the other from the page's `data-view` |
 | `test/demo/` | Records the animations in the README (`npm run demos`) |
 | `esbuild.mjs` | Bundles the extension, the webview (with Monaco) and Monaco's diff worker into `dist/`, stamping the extension and webview with the same build id (`src/shared/build.ts`) so a panel notices when VS Code is still running another build |
 
@@ -44,7 +45,7 @@ The UI tests (`test/ui`) serve the built webview the way VS Code does: the page 
 npm install --prefix /tmp/cs code-server
 
 # Point an extensions directory at this checkout.
-mkdir -p /tmp/cs-ext && ln -sfn "$PWD" /tmp/cs-ext/AndrewBenz.history-slider-0.3.0
+mkdir -p /tmp/cs-ext && ln -sfn "$PWD" /tmp/cs-ext/AndrewBenz.history-slider-$(node -p "require('./package.json').version")
 
 npm run build
 /tmp/cs/node_modules/.bin/code-server --auth none --bind-addr 127.0.0.1:8123 \
