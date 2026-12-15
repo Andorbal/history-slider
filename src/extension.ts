@@ -1,11 +1,11 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { repoRoot } from './branchGit';
-import { BRANCH_VIEW_TYPE, BranchPanel } from './branchPanel';
+import { BRANCH_VIEW_TYPE, BranchPanel, FILE_MENU_COMMANDS, GITLAB_TOKEN_KEY } from './branchPanel';
 import { gitPath, repositoryRoots } from './gitExtension';
 import { HistoryPanel, VIEW_TYPE, type OpenOptions } from './historyPanel';
 import { REVISION_SCHEME, RevisionContentProvider } from './revisionProvider';
-import type { BranchPanelState } from './shared/branchProtocol';
+import type { BranchPanelState, RowContext } from './shared/branchProtocol';
 import type { PanelState } from './shared/protocol';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -23,9 +23,17 @@ export function activate(context: vscode.ExtensionContext): void {
         BranchPanel.revive(panel, context, state);
       },
     }),
+    ...FILE_MENU_COMMANDS.map(([id, action]) => vscode.commands.registerCommand(id, (ctx: RowContext) => BranchPanel.menu(action, ctx))),
+    vscode.commands.registerCommand('historySlider.setGitLabToken', () => setGitLabToken(context)),
+    vscode.commands.registerCommand('historySlider.signInToGitHub', () => signInToGitHub()),
+    vscode.authentication.onDidChangeSessions((e) => {
+      if (e.provider.id === 'github' || e.provider.id === 'github-enterprise') BranchPanel.refreshPullRequests();
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('historySlider')) return;
-      const historyKeys = ['pageSize', 'followRenames', 'firstParentOnly', 'showStaged', 'maxFileSizeMB'];
+      const branchKeys = ['lookUpPullRequests', 'gitlabHosts', 'githubEnterpriseHosts', 'showReviewComments', 'syncViewedWithGitHub'];
+      if (branchKeys.some((k) => e.affectsConfiguration(`historySlider.${k}`))) BranchPanel.reloadAll(true);
+      const historyKeys = ['pageSize', 'followRenames', 'firstParentOnly', 'showStaged', 'maxFileSizeMB', 'editWorkingCopy'];
       if (historyKeys.some((k) => e.affectsConfiguration(`historySlider.${k}`))) {
         HistoryPanel.reloadAll();
         BranchPanel.reloadAll();
@@ -137,4 +145,43 @@ async function showBranchHistory(context: vscode.ExtensionContext, args: unknown
     return;
   }
   BranchPanel.show(context, root);
+}
+
+/** Stores (or, left empty, forgets) a GitLab access token, for merge requests of private projects. */
+async function setGitLabToken(context: vscode.ExtensionContext): Promise<void> {
+  const known = BranchPanel.gitlabHosts();
+  let host = known.length === 1 ? known[0] : undefined;
+  if (!host) {
+    host = await vscode.window.showInputBox({
+      title: 'GitLab instance',
+      prompt: 'The host name of the GitLab instance the token is for',
+      value: known[0] ?? 'gitlab.com',
+      validateInput: (v) => (/^[a-z0-9.-]+(:\d+)?$/i.test(v.trim()) ? undefined : 'A host name, like gitlab.com'),
+    });
+    if (!host) return;
+    host = host.trim().toLowerCase();
+  }
+  const token = await vscode.window.showInputBox({
+    title: `GitLab access token for ${host}`,
+    prompt: 'A personal access token with the read_api scope, to find the merge requests of private projects. Leave empty to forget the stored one.',
+    password: true,
+    ignoreFocusOut: true,
+  });
+  if (token === undefined) return;
+  const key = `${GITLAB_TOKEN_KEY}:${host}`;
+  if (token.trim()) await context.secrets.store(key, token.trim());
+  else await context.secrets.delete(key);
+  void vscode.window.showInformationMessage(token.trim() ? `History Slider: saved the GitLab token for ${host}.` : `History Slider: forgot the GitLab token for ${host}.`);
+  BranchPanel.refreshPullRequests();
+}
+
+/** Signs in to GitHub, so the pull requests of private repositories can be found. */
+async function signInToGitHub(): Promise<void> {
+  try {
+    await vscode.authentication.getSession('github', ['repo'], { createIfNone: true });
+  } catch (err) {
+    void vscode.window.showErrorMessage(`History Slider: could not sign in to GitHub: ${(err as Error).message}`);
+    return;
+  }
+  BranchPanel.refreshPullRequests();
 }

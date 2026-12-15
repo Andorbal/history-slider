@@ -35,6 +35,7 @@ export interface BranchHistoryOptions {
 
 export class BranchHistory {
   refs: RefEntry[] = [];
+  remotes: string[] = [];
   head: Head = {};
   branch!: BranchInfo;
   levels: BaseLevel[] = [];
@@ -72,6 +73,7 @@ export class BranchHistory {
     const { git, root } = this.options;
     const [refs, remotes, head] = await Promise.all([listRefs(git, root), listRemotes(git, root), readHead(git, root)]);
     this.refs = refs.filter((r) => !r.symref);
+    this.remotes = remotes;
     this.head = head;
     if (!head.sha && !refs.length) throw new GitError('This repository has no commits yet.');
     this.branch = this.resolveBranch(branchRef);
@@ -211,6 +213,12 @@ export class BranchHistory {
   async firstChangeAfter(sha: string, tip: string, file: string): Promise<string | undefined> {
     const out = await runGitText(this.options.git, ['rev-list', '--reverse', `${sha}..${tip}`, '--', file], this.options.root).catch(() => '');
     return out.split('\n')[0]?.trim() || undefined;
+  }
+
+  /** Whether a commit is on some remote-tracking branch, so links to it on the remote work. */
+  async isPushed(sha: string): Promise<boolean> {
+    const out = await runGitText(this.options.git, ['for-each-ref', '--count=1', '--contains', sha, '--format=%(refname)', 'refs/remotes'], this.options.root).catch(() => '');
+    return !!out.trim();
   }
 
   /** Every stop the slider shows, oldest first. */

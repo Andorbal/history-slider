@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
 import * as path from 'path';
+import type { PullRequestInfo, RemoteInfo, RemoteViewedState, ReviewThread, ViewedFiles } from '../../src/shared/branchProtocol';
 import type { DiffOptions } from '../../src/shared/protocol';
 import { webviewHtml } from '../../src/webviewHtml';
 import { buildBranchFixture } from './branchFixture';
@@ -13,6 +14,16 @@ export interface Scenario {
   view?: 'branch';
   /** Branch view: milliseconds the host takes to answer a diff. */
   diffDelay?: number;
+  /** Branch view: files already marked as viewed on the branch. */
+  viewed?: ViewedFiles;
+  /** Branch view: where the branch's remote is hosted. */
+  remote?: RemoteInfo;
+  /** Branch view: the branch's pull request, sent after init. */
+  pr?: PullRequestInfo;
+  /** Branch view: the pull request's review comments, sent after it. */
+  threads?: ReviewThread[];
+  /** Branch view: the pull request's files viewed on GitHub, sent after it. */
+  remoteViewed?: RemoteViewedState;
   theme?: keyof typeof THEMES;
   fixture?: FixtureOptions;
   /** Makes the host answer init with this error. */
@@ -24,6 +35,8 @@ export interface Scenario {
   build?: string | null;
   /** Options the host leaves out of init, like a host from a build that doesn't know them. */
   unknownOptions?: (keyof DiffOptions)[];
+  /** The host doesn't allow editing the working copy (the setting is off, or an older host). */
+  readOnlyWorkingCopy?: boolean;
 }
 
 const TYPES: Record<string, string> = {
@@ -72,6 +85,7 @@ export async function startHarness() {
     if ('other' in fixture) fixture.other.build = build;
     const options: Partial<DiffOptions> = fixture.init.options;
     for (const key of scenario.unknownOptions ?? []) delete options[key];
+    if (scenario.readOnlyWorkingCopy && 'editable' in fixture.init) delete fixture.init.editable;
     const theme = THEMES[scenario.theme ?? 'dark'];
     const nonce = 'harnessnonce';
     const script = `const __FIXTURE__ = ${JSON.stringify(fixture)};\nconst __SCENARIO__ = ${JSON.stringify(scenario)};\n${branch ? mockBranchHost : mockHost}`;

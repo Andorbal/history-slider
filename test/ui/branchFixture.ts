@@ -131,6 +131,9 @@ export function buildBranchFixture(): BranchFixture {
     base: featureA,
     commits: b.map((c) => c.stop),
     specials: [working],
+    editable: true,
+    canStage: true,
+    showComments: true,
   };
 
   const other: BranchInitPayload = {
