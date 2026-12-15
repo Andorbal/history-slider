@@ -1743,6 +1743,29 @@ button.link:hover {
   display: none;
 }
 
+/* Beats the square icon-button rule for .files-bar buttons, which squeezed it to 24px so its text spilled over its neighbours. */
+.files-bar button.viewed-toggle {
+  flex: none;
+  width: auto;
+  justify-content: flex-start;
+}
+
+/* In a narrow list, the checkbox's label gives way first, then the file count. */
+.files-bar .check {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.files-bar .check-box {
+  flex: none;
+}
+
+.files-bar .check-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .pane-tools .viewed-check {
   width: auto;
   gap: 4px;
