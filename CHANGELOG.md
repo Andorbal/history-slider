@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **History Slider without the rest of VS Code.** `bin/history-slider` starts a cut-down VS Code with a profile of its own (just this extension, with the activity bar, side bar, status bar and tabs hidden) that opens straight into the branch view of a repository, or a file's History Slider. See the README.
+- New setting `historySlider.openOnStartup` (off by default): open History Slider when a window starts, the history of the file the window was opened with or else the branch view of its folder. `focus` also closes the side bar and panel so History Slider fills the window.
+
 ## 0.5.0
 
 - **Review a branch** in the Branch History Slider:

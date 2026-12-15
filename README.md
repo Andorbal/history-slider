@@ -125,6 +125,24 @@ When the branch is pushed to GitHub or GitLab, History Slider adds some shortcut
 - **Right-click a file** for **Open in Pull Request** (straight to that file in the pull request's changes), **Open on GitHub** / **Open on GitLab** (the file as it is on the new side, or the old side for a deleted file), and **Copy Permalink**. The working copy and staged changes aren't on the remote, so their links use the branch's newest commit. If that commit isn't pushed yet, you're told the link won't work until it is.
 - Public repositories need no sign-in. For private ones, and to sync viewed files with GitHub, run **History Slider: Sign In to GitHub for Pull Requests** (it uses the GitHub account VS Code signs in to), or **History Slider: Set GitLab Access Token** with a token that has the `read_api` scope (it's kept in VS Code's secret storage). Self-hosted GitLab works when its host name contains `gitlab` or is listed in `historySlider.gitlabHosts`; GitHub Enterprise Server hosts go in `historySlider.githubEnterpriseHosts`. Turn the lookup off with `historySlider.lookUpPullRequests`.
 
+## Just History Slider, without the rest of VS Code
+
+For people who'd rather not use an IDE, `bin/history-slider` in this repository starts History Slider in a cut-down VS Code of its own: a separate profile with only this extension, no activity bar, side bar, status bar or tabs, that opens straight into History Slider.
+
+```sh
+history-slider               # the branch view of the repository you're in
+history-slider path/to/repo  # the branch view of another repository
+history-slider src/app.ts    # that file's History Slider
+```
+
+It needs VS Code (or VS Codium, Insiders...) with its `code` command on your `PATH`, and bash (on Windows, Git Bash). Copy the script somewhere on your `PATH`, or link to it. The first run installs History Slider from the Marketplace into the profile, and the first time a repository is opened VS Code asks whether you trust it.
+
+- The profile lives in `~/.local/share/history-slider` (`HISTORY_SLIDER_HOME` changes that), apart from your own VS Code's settings and extensions. Its settings are in `data/User/settings.json` there: written once, so your changes stick. Delete the file to get the defaults back.
+- `HISTORY_SLIDER_CODE=codium` (or `code-insiders`) runs another build of VS Code. `HISTORY_SLIDER_VSIX=path/to/history-slider.vsix` installs that build of the extension instead of the Marketplace's.
+- What does the opening is the `historySlider.openOnStartup` setting (`focus` in the profile), so the same works in any VS Code profile you set it in.
+- Each repository opens in its own window. When its window is already open, VS Code brings that window forward instead of starting a new one, so `history-slider <file>` then opens the file there rather than its History Slider; press `Ctrl+Alt+H` (`⌃⌘H` on macOS) to see its history.
+- It's still VS Code underneath: **Open Changes**, **Open File** and the Command Palette (`Ctrl+Shift+P`) still work, and open VS Code's own editors.
+
 ## Settings
 
 | Setting | Default | |
@@ -140,6 +158,7 @@ When the branch is pushed to GitHub or GitLab, History Slider adds some shortcut
 | `historySlider.wordWrap` | `false` | Wrap long lines (also a toolbar toggle) |
 | `historySlider.contentChangesOnly` | `true` | Hide commits that only rename the file, change its mode or convert its line endings (also the **Content changes only** checkbox) |
 | `historySlider.editWorkingCopy` | `true` | Edit the working copy in the diff (a file's, and the branch view's on the checked-out branch), with buttons to revert changes |
+| `historySlider.openOnStartup` | `"off"` | Open History Slider when a window starts (the history of the file the window was opened with, otherwise the branch view); `"focus"` also closes the side bar and panel. Used by the [cut-down launcher](#just-history-slider-without-the-rest-of-vs-code) |
 | `historySlider.showEditorTitleButton` | `true` | Show the button in the editor title bar |
 | `historySlider.lookUpPullRequests` | `true` | Find the branch's pull request (GitHub) or merge request (GitLab) in the branch view |
 | `historySlider.showReviewComments` | `true` | Show the pull request's review comments in the branch view's diff |

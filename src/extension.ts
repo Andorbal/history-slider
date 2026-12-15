@@ -43,9 +43,45 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
   );
+  void openOnStartup(context);
 }
 
 export function deactivate(): void {}
+
+/**
+ * Opens History Slider when the window starts, if `historySlider.openOnStartup`
+ * says to (the `history-slider` launcher turns it on): the history of the file
+ * the window was opened with, otherwise the branch view of its folder. The
+ * extension activates once per window, so this runs once per window.
+ */
+async function openOnStartup(context: vscode.ExtensionContext): Promise<void> {
+  const mode = vscode.workspace.getConfiguration('historySlider').get<string>('openOnStartup', 'off');
+  if (mode !== 'open' && mode !== 'focus') return;
+  const editor = vscode.window.activeTextEditor;
+  const file = editor?.document.uri.scheme === 'file' ? editor.document.uri : undefined;
+  if (file) showHistory(context, [file]);
+  // A panel restored from the last session already shows what the window is for.
+  else if (!ownPanelOpen()) await showBranchHistory(context, []);
+  if (mode !== 'focus') return;
+  for (const command of ['workbench.action.closeSidebar', 'workbench.action.closePanel', 'workbench.action.closeAuxiliaryBar']) {
+    await vscode.commands.executeCommand(command).then(undefined, () => undefined);
+  }
+  // The file only came along to say whose history to show. Unsaved edits keep it open.
+  if (file) {
+    const key = file.toString();
+    const tabs = vscode.window.tabGroups.all
+      .flatMap((g) => g.tabs)
+      .filter((t) => t.input instanceof vscode.TabInputText && t.input.uri.toString() === key && !t.isDirty);
+    if (tabs.length) await vscode.window.tabGroups.close(tabs, true);
+  }
+}
+
+/** Whether a History Slider panel (a file's or a branch's) is open in this window. */
+function ownPanelOpen(): boolean {
+  return vscode.window.tabGroups.all
+    .flatMap((g) => g.tabs)
+    .some((t) => t.input instanceof vscode.TabInputWebview && [VIEW_TYPE, BRANCH_VIEW_TYPE].some((v) => (t.input as vscode.TabInputWebview).viewType.endsWith(v)));
+}
 
 function isUri(value: unknown): value is vscode.Uri {
   return value instanceof vscode.Uri;

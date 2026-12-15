@@ -4,7 +4,7 @@
 
 | Path | What lives there |
 | --- | --- |
-| `src/extension.ts` | Activation, the `historySlider.showHistory` command, working out which file (and commit) it was invoked on |
+| `src/extension.ts` | Activation, the `historySlider.showHistory` command, working out which file (and commit) it was invoked on, and opening a panel on startup (`historySlider.openOnStartup`) |
 | `src/historyPanel.ts` | One webview panel per file: loads history, serves file contents, watches the file and repository |
 | `src/fileHistory.ts`, `src/git.ts` | Git access (`git log --follow`, a long-lived `git cat-file --batch`). No `vscode` imports, so they are tested against real repositories |
 | `src/branchPanel.ts` | One webview panel per repository for the branch view: picks the branch, opens files in the diff editor or their own History Slider, refreshes on repository changes |
@@ -15,6 +15,7 @@
 | `src/shared/branchProtocol.ts` | Messages between the extension and the branch view, and what each row of the file list hands VS Code's context menu (`data-vscode-context`, whose keys the `webview/context` menu's `when` clauses use) |
 | `src/shared/protocol.ts` | Messages between the extension and the webview |
 | `webview/` | The panel UI: `slider.ts` (timeline and handles), `sliderModel.ts` (pure layout/selection logic), `diffView.ts` (Monaco diff editor), `card.ts` (commit popup), `app.ts` (wiring). The branch view adds `branchApp.ts` (its wiring), `fileList.ts` (the virtualized file tree), `fileFilter.ts` (pure filtering, globs and tree building) `review.ts` (pure logic for files marked as viewed, and syncing them with GitHub) and `comments.ts` (where review comments go in the diff, and how they're drawn); `main.ts` starts one or the other from the page's `data-view` |
+| `bin/history-slider` | The launcher for a cut-down VS Code that just shows History Slider: a profile of its own (`--user-data-dir`, `--extensions-dir`) with default settings that hide the workbench and turn on `historySlider.openOnStartup`, which `openOnStartup` in `src/extension.ts` acts on. Not part of the `.vsix` |
 | `test/demo/` | Records the animations in the README (`npm run demos`) |
 | `esbuild.mjs` | Bundles the extension, the webview (with Monaco) and Monaco's diff worker into `dist/`, stamping the extension and webview with the same build id (`src/shared/build.ts`) so a panel notices when VS Code is still running another build |
 

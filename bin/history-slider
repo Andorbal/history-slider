@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Opens History Slider in a cut-down VS Code of its own: a separate profile
+# with only this extension and most of the workbench hidden, for people who
+# want the history and branch views without the rest of the IDE.
+#
+#   history-slider               branch view of the repository you're in
+#   history-slider <folder>      branch view of the repository holding <folder>
+#   history-slider <file>        that file's History Slider
+#
+# Environment:
+#   HISTORY_SLIDER_CODE   the VS Code command to run (default: code; or code-insiders, codium...)
+#   HISTORY_SLIDER_HOME   where the profile lives (default: ~/.local/share/history-slider)
+#   HISTORY_SLIDER_VSIX   a .vsix to install, instead of the Marketplace's History Slider
+set -euo pipefail
+
+usage() {
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+  echo "history-slider: $*" >&2
+  exit 1
+}
+
+case "${1:-}" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+esac
+[ $# -le 1 ] || die "give one folder or file (see --help)"
+
+code_cmd=${HISTORY_SLIDER_CODE:-code}
+home=${HISTORY_SLIDER_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/history-slider}
+command -v "$code_cmd" > /dev/null || die "can't find '$code_cmd'. Install VS Code and its 'code' command, or set HISTORY_SLIDER_CODE."
+command -v git > /dev/null || die "can't find git"
+
+target=${1:-.}
+if [ -d "$target" ]; then
+  dir=$target
+  file=
+elif [ -f "$target" ]; then
+  dir=$(dirname -- "$target")
+  file=$(cd -- "$dir" && pwd -P)/$(basename -- "$target")
+else
+  die "no such file or folder: $target"
+fi
+root=$(git -C "$dir" rev-parse --show-toplevel 2> /dev/null) || die "$target isn't in a git repository"
+
+code=("$code_cmd" --user-data-dir "$home/data" --extensions-dir "$home/extensions")
+
+# Settings for the cut-down window. Written once, so changes made to it later are kept.
+settings=$home/data/User/settings.json
+if [ ! -f "$settings" ]; then
+  mkdir -p -- "$(dirname -- "$settings")"
+  cat > "$settings" << 'EOF'
+{
+  "historySlider.openOnStartup": "focus",
+  "window.title": "History Slider: ${rootName}",
+  "window.commandCenter": false,
+  "window.menuBarVisibility": "compact",
+  "workbench.activityBar.location": "hidden",
+  "workbench.statusBar.visible": false,
+  "workbench.editor.showTabs": "none",
+  "workbench.editor.empty.hint": "hidden",
+  "workbench.startupEditor": "none",
+  "workbench.layoutControl.enabled": false,
+  "workbench.tips.enabled": false,
+  "workbench.secondarySideBar.defaultVisibility": "hidden",
+  "workbench.welcomePage.walkthroughs.openOnInstall": false,
+  "breadcrumbs.enabled": false,
+  "editor.minimap.enabled": false,
+  "chat.disableAIFeatures": true,
+  "chat.commandCenter.enabled": false,
+  "extensions.ignoreRecommendations": true,
+  "update.mode": "none"
+}
+EOF
+fi
+
+if [ -n "${HISTORY_SLIDER_VSIX:-}" ]; then
+  [ -f "$HISTORY_SLIDER_VSIX" ] || die "no such .vsix: $HISTORY_SLIDER_VSIX"
+  "${code[@]}" --install-extension "$HISTORY_SLIDER_VSIX" --force > /dev/null
+elif ! "${code[@]}" --list-extensions | grep -qix 'andrewbenz.history-slider'; then
+  echo "history-slider: installing History Slider from the VS Code Marketplace..." >&2
+  "${code[@]}" --install-extension AndrewBenz.history-slider > /dev/null
+fi
+
+# The folder makes VS Code's git support watch the repository, so the views
+# refresh on commits and checkouts. The file, if any, says whose history to show.
+if [ -n "$file" ]; then
+  exec "${code[@]}" "$root" "$file"
+else
+  exec "${code[@]}" "$root"
+fi

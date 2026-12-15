@@ -31,7 +31,8 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onWebviewPanel:historySlider.history",
-    "onWebviewPanel:historySlider.branch"
+    "onWebviewPanel:historySlider.branch",
+    "onStartupFinished"
   ],
   "contributes": {
     "commands": [
@@ -464,6 +465,21 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "When the newer side of the diff is the working copy (in a file's History Slider, or the Branch History Slider of the checked-out branch), edit it right in the diff, with buttons to revert each change to the older side. Edits go to the file in VS Code (unsaved until you save)."
+        },
+        "historySlider.openOnStartup": {
+          "type": "string",
+          "enum": [
+            "off",
+            "open",
+            "focus"
+          ],
+          "enumDescriptions": [
+            "Don't open anything when a window starts.",
+            "Open History Slider when a window starts.",
+            "Open History Slider when a window starts, and close the side bar, the panel and the file the window was opened with, so History Slider fills the window."
+          ],
+          "default": "off",
+          "markdownDescription": "Open History Slider when a window starts: the History Slider of the file the window was opened with (`code <folder> <file>`), otherwise the Branch History Slider of its folder, unless one is already open. Meant for a cut-down VS Code that just shows History Slider, like the one the `history-slider` launcher script starts (see the README)."
         },
         "historySlider.showEditorTitleButton": {
           "type": "boolean",
