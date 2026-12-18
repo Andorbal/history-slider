@@ -26,6 +26,14 @@ export interface DiffHooks {
   onSave?(): void;
   /** Stage (or unstage) the changes on these lines of the new side (see `setStaging`). */
   onStage?(unstage: boolean, ranges: LineRange[]): void;
+  /** Write a review comment on these lines of one side (see `setCommenting`). */
+  onComment?(side: 'old' | 'new', start: number, end: number): void;
+}
+
+/** Which sides' lines can take a review comment. */
+export interface CommentSides {
+  old: boolean;
+  new: boolean;
 }
 
 /** What the new side's changes can do in git: be staged (working copy), unstaged (staged version), or neither. */
@@ -42,6 +50,7 @@ export interface Zone {
 /** A webview has one diff view; the gutter's Stage / Unstage buttons go to it. */
 let activeView: DiffView | undefined;
 let stageModeKey: { set(value: string): void } | undefined;
+let commentKeys: { old?: { set(value: boolean): void }; new?: { set(value: boolean): void } } = {};
 
 interface GutterArg {
   mapping?: { modified?: { startLineNumber: number; endLineNumberExclusive: number } };
@@ -77,6 +86,17 @@ function registerStaging(): void {
   } catch (err) {
     // Monaco's internals moved: the toolbar and context menu still stage.
     console.warn('History Slider: no Stage buttons in the diff gutter', err);
+  }
+}
+
+/** Context keys saying which side of the diff can take a review comment, for the context menu. */
+function registerCommentKeys(): void {
+  if (commentKeys.old) return;
+  try {
+    const service = StandaloneServices.get<{ createKey(key: string, value: boolean): { set(value: boolean): void } }>(IContextKeyService);
+    commentKeys = { old: service.createKey('historySlider.commentOld', false), new: service.createKey('historySlider.commentNew', false) };
+  } catch (err) {
+    console.warn('History Slider: no Add Review Comment in the diff’s context menu', err);
   }
 }
 
@@ -122,9 +142,12 @@ export class DiffView {
   private fileName = 'file';
   private stageMode: StageMode;
   private zones: Zone[] = [];
-  private zoneIds: { editor: monaco.editor.ICodeEditor; id: string; observer: ResizeObserver }[] = [];
+  private zoneIds: { editor: monaco.editor.ICodeEditor; id: string; observer: ResizeObserver; holder: HTMLElement }[] = [];
   /** What the zones in place show, so the same ones aren't rebuilt on every update (e.g. while typing). */
   private placedKey = '';
+  private commenting: CommentSides = { old: false, new: false };
+  /** The + shown in the gutter of the line under the mouse, on each side. */
+  private readonly hoverGlyph: Record<'old' | 'new', monaco.editor.IEditorDecorationsCollection>;
 
   constructor(
     host: HTMLElement,
@@ -176,6 +199,9 @@ export class DiffView {
     modifiedEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => this.hooks.onSave?.());
     activeView = this;
     registerStaging();
+    registerCommentKeys();
+    this.hoverGlyph = { old: this.editor.getOriginalEditor().createDecorationsCollection(), new: modifiedEditor.createDecorationsCollection() };
+    for (const side of ['old', 'new'] as const) this.setupCommenting(side);
     for (const [mode, label, key] of [
       ['stage', 'Stage Selected Ranges', monaco.KeyCode.KeyS],
       ['unstage', 'Unstage Selected Ranges', monaco.KeyCode.KeyN],
@@ -259,6 +285,97 @@ export class DiffView {
   }
 
   /**
+   * Lets the lines of each side take review comments: a + in the gutter of the
+   * line under the mouse (for the selected lines when it is among them), and
+   * Add Review Comment in the context menu.
+   */
+  setCommenting(sides: CommentSides): void {
+    if (sides.old === this.commenting.old && sides.new === this.commenting.new) return;
+    this.commenting = { ...sides };
+    for (const side of ['old', 'new'] as const) {
+      this.sideEditor(side).updateOptions({ glyphMargin: sides[side] });
+      if (!sides[side]) this.hoverGlyph[side].clear();
+      commentKeys[side]?.set(sides[side]);
+    }
+  }
+
+  /** Which sides can take review comments now. */
+  commentingSides(): CommentSides {
+    return { ...this.commenting };
+  }
+
+  /** The text of a line of one side, without its line ending. */
+  lineText(side: 'old' | 'new', line: number): string | undefined {
+    const model = this.sideEditor(side).getModel();
+    return model && line >= 1 && line <= model.getLineCount() ? model.getLineContent(line) : undefined;
+  }
+
+  /** Lines `start` to `end` of one side, joined. */
+  linesText(side: 'old' | 'new', start: number, end: number): string | undefined {
+    const model = this.sideEditor(side).getModel();
+    if (!model || start < 1 || end > model.getLineCount()) return undefined;
+    return model.getValueInRange(new monaco.Range(start, 1, end, model.getLineMaxColumn(end)));
+  }
+
+  /** Scrolls a line of one side into the middle of the view. */
+  revealLine(side: 'old' | 'new', line: number): void {
+    const editor = this.sideEditor(side);
+    const n = Math.min(Math.max(1, line), editor.getModel()?.getLineCount() ?? 1);
+    editor.revealLineInCenter(n);
+  }
+
+  private sideEditor(side: 'old' | 'new'): monaco.editor.IStandaloneCodeEditor {
+    return side === 'old' ? this.editor.getOriginalEditor() : this.editor.getModifiedEditor();
+  }
+
+  /** The lines a comment started from `line` covers: the selection, when the line is in it. */
+  private commentRange(side: 'old' | 'new', line?: number): [number, number] | undefined {
+    const sel = this.sideEditor(side).getSelection();
+    if (sel && !sel.isEmpty()) {
+      const end = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+      if (line === undefined || (line >= sel.startLineNumber && line <= end)) return [sel.startLineNumber, end];
+    }
+    return line === undefined ? (sel ? [sel.positionLineNumber, sel.positionLineNumber] : undefined) : [line, line];
+  }
+
+  private setupCommenting(side: 'old' | 'new'): void {
+    const editor = this.sideEditor(side);
+    const Target = monaco.editor.MouseTargetType;
+    editor.onMouseMove((e) => {
+      const line = e.target.position?.lineNumber;
+      if (!this.commenting[side] || !line || e.target.type === Target.CONTENT_VIEW_ZONE || e.target.type === Target.GUTTER_VIEW_ZONE) {
+        this.hoverGlyph[side].clear();
+        return;
+      }
+      const [start, end] = this.commentRange(side, line)!;
+      this.hoverGlyph[side].set([
+        {
+          range: new monaco.Range(line, 1, line, 1),
+          options: { glyphMarginClassName: 'hs-comment-glyph hsi hsi-add', glyphMarginHoverMessage: { value: start === end ? 'Add a review comment' : `Add a review comment on lines ${start}–${end}` } },
+        },
+      ]);
+    });
+    editor.onMouseLeave(() => this.hoverGlyph[side].clear());
+    editor.onMouseDown((e) => {
+      const line = e.target.position?.lineNumber;
+      if (!this.commenting[side] || !line || e.target.type !== Target.GUTTER_GLYPH_MARGIN) return;
+      const range = this.commentRange(side, line)!;
+      this.hooks.onComment?.(side, range[0], range[1]);
+    });
+    editor.addAction({
+      id: `historySlider.addReviewComment.${side}`,
+      label: 'Add Review Comment',
+      precondition: side === 'old' ? 'historySlider.commentOld' : 'historySlider.commentNew',
+      contextMenuGroupId: '1_modification',
+      contextMenuOrder: 1,
+      run: () => {
+        const range = this.commentRange(side);
+        if (range && this.commenting[side]) this.hooks.onComment?.(side, range[0], range[1]);
+      },
+    });
+  }
+
+  /**
    * Shows nodes between lines (review comments), replacing those shown before.
    * They're placed again whenever the models change.
    */
@@ -279,7 +396,17 @@ export class DiffView {
   private placeZones(): void {
     const model = this.editor.getModel();
     const key = this.zones.map((z) => `${z.side}:${z.afterLine}:${z.node.innerHTML}`).join('\0');
-    if (key === this.placedKey && this.zoneIds.length === this.zones.length) return;
+    if (key === this.placedKey && this.zoneIds.length === this.zones.length) {
+      // The same zones, perhaps drawn again: show the new nodes (something may have moved into them, like a reply box).
+      this.zones.forEach((zone, i) => {
+        const z = this.zoneIds[i];
+        if (z.holder.firstElementChild === zone.node) return;
+        z.holder.replaceChildren(zone.node);
+        z.observer.disconnect();
+        z.observer.observe(zone.node);
+      });
+      return;
+    }
     this.clearZones();
     if (!model || model.modified === this.empty[1]) return;
     this.placedKey = key;
@@ -303,14 +430,15 @@ export class DiffView {
       editor.changeViewZones((a) => (id = a.addZone(spec)));
       // The node's height depends on the editor's width: follow it.
       const observer = new ResizeObserver(() => {
-        const height = Math.ceil(zone.node.getBoundingClientRect().height) + 8;
+        const node = holder.firstElementChild;
+        const height = node ? Math.ceil(node.getBoundingClientRect().height) + 8 : 0;
         if (height > 8 && height !== spec.heightInPx) {
           spec.heightInPx = height;
           editor.changeViewZones((a) => a.layoutZone(id));
         }
       });
       observer.observe(zone.node);
-      this.zoneIds.push({ editor, id, observer });
+      this.zoneIds.push({ editor, id, observer, holder });
     }
   }
 

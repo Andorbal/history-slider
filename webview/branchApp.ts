@@ -8,6 +8,8 @@ import {
   type BranchPanelState,
   type BranchWebviewMessage,
   type ChangeKind,
+  type CommentTarget,
+  type DraftComment,
   type FileChange,
   type FileTouch,
   type FilterState,
@@ -16,6 +18,9 @@ import {
   type RemoteInfo,
   type RemoteViewedState,
   type RepoDiff,
+  type ReviewAction,
+  type ReviewEvent,
+  type ReviewStatus,
   type ReviewThread,
   type RowContext,
   type SortMode,
@@ -23,8 +28,9 @@ import {
 import { BUILD_ID } from '../src/shared/build';
 import { WORKING_ID, type ContentResult, type DiffOptions, type LineRange, type Stop, type TextEdit } from '../src/shared/protocol';
 import { Card, type CardRole } from './card';
-import { placeThreads, threadHtml } from './comments';
-import { DiffView, type DiffStats, type StageMode } from './diffView';
+import { draftId, draftThread, placeThreads, threadHtml } from './comments';
+import { Composer, type ComposerTarget } from './composer';
+import { DiffView, type CommentSides, type DiffStats, type StageMode, type Zone } from './diffView';
 import { allDirs, basename, buildTree, compileQuery, dirname, filterFiles, listRows, treeRows, type DirNode, type Row } from './fileFilter';
 import { FileList, KINDS, badgeHtml, renamedFrom, statsHtml } from './fileList';
 import { escapeHtml, plural, relativeTime, stopLabel } from './format';
@@ -32,6 +38,7 @@ import { resolveLanguage } from './languages';
 import { Slider, type InspectMode } from './slider';
 import { orderSelection } from './sliderModel';
 import { countViewed, filesUnder, mergeRemoteViewed, nodeFiles, remoteViewedChanges, setViewed, toViewedFiles, viewedStatus } from './review';
+import { ReviewPanel, checksIconHtml, checksText, reviewVerdict } from './reviewPanel';
 
 export interface BranchHostApi {
   postMessage(message: BranchWebviewMessage): void;
@@ -69,6 +76,8 @@ const SHORTCUTS: [string, string][] = [
   ['V', 'Mark the file as viewed (and go to the next one), or not viewed'],
   ['Shift+V', 'Hide / show the files marked as viewed'],
   ['M', 'Show / hide review comments in the diff'],
+  ['Shift+R', 'Open the Review panel: submit your review, approve or request changes'],
+  ['Ctrl+Enter in a comment', 'Add it to your review (or reply, or save)'],
   ['Ctrl+S / ⌘S in the diff', 'Save the working copy after editing it'],
   ['Ctrl+K Ctrl+Alt+S in the diff', 'Stage the changes on the selected lines'],
   ['Ctrl+K Ctrl+N in the diff', 'Unstage the selected lines (new side on Staged)'],
@@ -103,6 +112,7 @@ export class BranchApp {
     | 'noise'
     | 'viewedToggle'
     | 'pr'
+    | 'reviewButton'
     | 'sort'
     | 'paneHead'
     | 'paneComments'
@@ -137,8 +147,19 @@ export class BranchApp {
   private pr?: PullRequestInfo;
   /** GitHub's viewed files for the pull request, when synced (see mergeRemoteViewed). */
   private remoteViewed?: RemoteViewedState;
-  /** The pull request's review comments, by the path they are on. */
+  /** The pull request's review comments and the pending ones, by the path they are on. */
   private threads = new Map<string, ReviewThread[]>();
+  /** The review comments on GitHub or GitLab, and those of the review being written here. */
+  private remoteThreads: ReviewThread[] = [];
+  private drafts: DraftComment[] = [];
+  /** Reviewers, checks and description of the pull request. */
+  private reviewStatus?: ReviewStatus;
+  private readonly composer: Composer;
+  private readonly reviewPanel: ReviewPanel;
+  private readonly pendingReview = new Map<number, (error: string | undefined) => void>();
+  /** A line to bring into view when the file's diff next shows. */
+  private revealAt?: { path: string; side: 'old' | 'new'; line: number };
+  private focusComposer = false;
   /** Conversations opened or closed by hand; otherwise resolved ones start closed. */
   private readonly threadOpen = new Map<string, boolean>();
   private commentsHidden = false;
@@ -181,6 +202,7 @@ export class BranchApp {
           <nav class="chain" aria-label="Base"></nav>
           <span class="file-count"></span>
           <button class="pr-chip" data-cmd="openPr" hidden></button>
+          <button class="review-button" data-cmd="toggleReview" aria-expanded="false" hidden></button>
         </div>
         <div class="toolbar" role="toolbar">
           <button data-cmd="older" title="Step both handles one commit older ( [ )"><span class="hsi hsi-arrow-left"></span></button>
@@ -248,6 +270,7 @@ export class BranchApp {
         <p>Right-click a file or folder for more: copy its path, reveal it, mark it as viewed, or open it on GitHub or GitLab.</p>
         <p>With the new handle on the working copy you can edit the file in the diff, revert a change with the arrow beside it, or stage it with +. With it on Staged, − unstages a change.</p>
         <p>A pull request's review comments show under the lines they are on. Files you check as Viewed on GitHub are checked here too, and the other way round.</p>
+        <p>To comment, show the pull request's changes (its button above the diff), hover a line and click + in the gutter, or select lines and right-click. Comments go into your review until you submit it from the Review button (Shift+R), with Comment, Approve or Request changes. Each conversation has Reply and Resolve.</p>
       </div>
       <div class="toast" hidden></div>`;
     const q = (sel: string) => this.root.querySelector(sel) as HTMLElement;
@@ -266,6 +289,7 @@ export class BranchApp {
       noise: q('input.noise'),
       viewedToggle: q('.viewed-toggle'),
       pr: q('.pr-chip'),
+      reviewButton: q('.review-button'),
       sort: q('select.sort'),
       paneHead: q('.pane-head'),
       paneComments: q('.pane-comments'),
@@ -313,6 +337,19 @@ export class BranchApp {
     );
     q('.list-slot').replaceWith(this.list.el);
 
+    this.composer = new Composer({ submit: (now) => void this.submitComposer(now), cancel: () => this.closeComposer() });
+    this.reviewPanel = new ReviewPanel({
+      submit: (event, body) => void this.submitReview(event, body),
+      discard: () => void this.reviewAction({ action: 'discardDrafts' }),
+      unapprove: () => void this.reviewAction({ action: 'unapprove' }, 'Approval revoked'),
+      showDraft: (id) => this.showDraft(id),
+      deleteDraft: (id) => void this.reviewAction({ action: 'deleteDraft', id }),
+      showChanges: () => this.showPrChanges(),
+      openUrl: (url) => this.post({ type: 'openUrl', url }),
+      close: () => this.toggleReview(false),
+    });
+    this.root.appendChild(this.reviewPanel.el);
+
     this.root.addEventListener('click', (e) => this.onClick(e));
     this.el.query.addEventListener('input', () => this.onQueryInput());
     this.el.query.addEventListener('keydown', (e) => this.onQueryKey(e));
@@ -346,6 +383,9 @@ export class BranchApp {
       editable: () => !!this.diff?.isEditable(),
       zones: () => [...this.root.querySelectorAll('.hs-zone .hs-thread')].map((e) => (e as HTMLElement).dataset.thread),
       remoteViewed: () => this.remoteViewed,
+      drafts: () => this.drafts,
+      composer: () => this.composer.target?.kind,
+      commenting: () => this.diff?.commentingSides(),
     };
   }
 
@@ -398,6 +438,7 @@ export class BranchApp {
         this.applyOptions(msg.options);
         break;
       case 'pullRequest':
+        if (msg.pr?.url !== this.pr?.url) this.closeComposer();
         this.pr = msg.pr;
         this.renderPr();
         this.renderChain();
@@ -415,6 +456,22 @@ export class BranchApp {
       case 'remoteViewed':
         this.onRemoteViewed(msg.state);
         break;
+      case 'drafts':
+        this.drafts = msg.drafts;
+        this.rebuildThreads();
+        this.renderPr();
+        break;
+      case 'reviewStatus':
+        this.reviewStatus = msg.status;
+        this.renderPr();
+        if (this.drafts.length) this.rebuildThreads();
+        break;
+      case 'reviewDone': {
+        const done = this.pendingReview.get(msg.requestId);
+        this.pendingReview.delete(msg.requestId);
+        done?.(msg.error);
+        break;
+      }
     }
   }
 
@@ -457,6 +514,10 @@ export class BranchApp {
       this.pr = undefined;
       this.remoteViewed = undefined;
       this.threads.clear();
+      this.remoteThreads = [];
+      this.drafts = [];
+      this.reviewStatus = undefined;
+      this.closeComposer();
       this.threadOpen.clear();
       this.shownPair = '';
     }
@@ -846,8 +907,15 @@ export class BranchApp {
   // ---- review comments ----
 
   private setThreads(threads: ReviewThread[]): void {
+    this.remoteThreads = threads;
+    this.rebuildThreads();
+  }
+
+  /** The conversations by path: those on GitHub or GitLab, and the comments of the review being written. */
+  private rebuildThreads(): void {
     this.threads.clear();
-    for (const t of threads) this.threads.set(t.path, [...(this.threads.get(t.path) ?? []), t]);
+    const author = this.reviewStatus?.viewer ?? 'You';
+    for (const t of [...this.remoteThreads, ...this.drafts.map((d) => draftThread(d, author))]) this.threads.set(t.path, [...(this.threads.get(t.path) ?? []), t]);
     this.list.refresh();
     if (this.file) {
       this.renderPaneHead(this.resolveSides());
@@ -873,25 +941,270 @@ export class BranchApp {
   private threadNode(t: ReviewThread, moved: boolean | undefined, where?: string): HTMLElement {
     const node = document.createElement('div');
     node.className = 'hs-zone-content';
-    node.innerHTML = threadHtml(t, { provider: this.remote?.label ?? 'GitHub', collapsed: !this.isThreadOpen(t), moved, where });
+    const c = this.composer.target;
+    const composing = (c?.kind === 'reply' && c.threadId === t.id) || (c?.kind === 'edit' && `draft:${c.draftId}` === t.id);
+    node.innerHTML = threadHtml(t, { provider: this.remote?.label ?? 'GitHub', collapsed: !composing && !this.isThreadOpen(t), moved, where, actions: !!this.pr });
+    if (composing) {
+      const box = node.querySelector('.hs-thread')!;
+      box.classList.add(c!.kind === 'edit' ? 'editing' : 'replying');
+      box.querySelector('.hs-reply-slot')?.appendChild(this.composer.el);
+    }
     return node;
   }
 
+  // ---- writing the review ----
+
+  /** Asks the host to do something with the review; resolves with its error, if any. */
+  private reviewRequest(a: ReviewAction): Promise<string | undefined> {
+    const requestId = ++this.requestSeq;
+    return new Promise((resolve) => {
+      this.pendingReview.set(requestId, resolve);
+      this.post({ type: 'review', requestId, ...a } as BranchWebviewMessage);
+    });
+  }
+
+  /** A review action from a button: says when it fails (or, with `done`, when it worked). */
+  private async reviewAction(a: ReviewAction, done?: string): Promise<void> {
+    this.reviewPanel.setBusy(true);
+    const error = await this.reviewRequest(a);
+    this.reviewPanel.setBusy(false);
+    if (error) this.toast(error);
+    else if (done) this.toast(done);
+  }
+
+  /** The commit on the left end of the pull request's changes: where it branched from the branch it merges into. */
+  private prBaseLevel(): number {
+    const pr = this.pr;
+    const levels = this.payload?.levels ?? [];
+    return pr ? levels.findIndex((l) => l.branches.some((b) => b === pr.baseBranch || b.endsWith(`/${pr.baseBranch}`))) : -1;
+  }
+
+  private isPrHead(stop: Stop | undefined): boolean {
+    const head = this.pr?.headSha;
+    return !!head && stop?.kind === 'commit' && (stop.sha ?? stop.id) === head;
+  }
+
+  /** The handles are on the pull request's base and head. */
+  private atPrChanges(): boolean {
+    const { oldStop, newStop } = this.ordered();
+    if (!this.isPrHead(newStop)) return false;
+    const level = this.prBaseLevel();
+    return level < 0 || oldStop?.id === this.payload!.levels[level].sha;
+  }
+
+  /**
+   * Which sides of the file's diff can take a review comment. A comment is on
+   * the pull request's head (new side) or its base (old side), so the handles
+   * must be there: new on the head commit, and for the old side, old on the base.
+   */
+  private commentSides(sides: Sides, oldStop: Stop, newStop: Stop): CommentSides {
+    const none = { old: false, new: false };
+    if (!this.pr || this.payload?.showComments === false || this.commentsHidden || oldStop.id === newStop.id || !this.isPrHead(newStop)) return none;
+    const level = this.prBaseLevel();
+    const atBase = level >= 0 && oldStop.id === this.payload!.levels[level].sha;
+    return { new: !!sides.newPath, old: !!sides.oldPath && atBase && this.options.renderSideBySide };
+  }
+
+  /** Opens a box for a new comment on lines of the file in the pane. */
+  private startComment(side: 'old' | 'new', start: number, end: number): void {
+    const pr = this.pr;
+    const { oldStop, newStop } = this.ordered();
+    const diff = this.diff;
+    if (!pr?.headSha || !oldStop || !newStop || !this.file || !diff) return;
+    const sides = this.resolveSides();
+    if (!this.commentSides(sides, oldStop, newStop)[side]) return;
+    const path = sides.newPath ?? sides.oldPath!;
+    const target: CommentTarget = {
+      path,
+      oldPath: sides.oldPath && sides.oldPath !== path ? sides.oldPath : undefined,
+      side,
+      line: end,
+      startLine: start < end ? start : undefined,
+      anchor: diff.lineText(side, end),
+      commitId: pr.headSha,
+    };
+    const where = `${start < end ? `lines ${start.toLocaleString()}–${end.toLocaleString()}` : `line ${end.toLocaleString()}`}${side === 'old' ? ' of the old side' : ''}`;
+    this.openComposer({ kind: 'new', target, where, suggestion: side === 'new' ? diff.linesText('new', start, end) : undefined });
+  }
+
+  private openComposer(target: ComposerTarget): void {
+    const labels =
+      target.kind === 'new'
+        ? { primary: this.drafts.length ? 'Add review comment' : 'Start a review', secondary: 'Add single comment' }
+        : target.kind === 'reply'
+          ? { primary: 'Reply' }
+          : { primary: 'Save' };
+    this.composer.open(target, labels);
+    if (target.kind === 'reply') this.threadOpen.set(target.threadId, true);
+    this.focusComposer = true;
+    if (this.file) this.updatePane();
+  }
+
+  private closeComposer(): void {
+    if (!this.composer.target) return;
+    this.composer.close();
+    if (this.file) this.updatePane();
+  }
+
+  private async submitComposer(now: boolean): Promise<void> {
+    const t = this.composer.target;
+    const body = this.composer.text();
+    if (!t) return;
+    if (!body.trim()) {
+      this.composer.setError('Write something first');
+      return;
+    }
+    const action: ReviewAction =
+      t.kind === 'new'
+        ? { action: 'addComment', target: t.target, body, now }
+        : t.kind === 'reply'
+          ? { action: 'reply', threadId: t.threadId, body }
+          : { action: 'editDraft', id: t.draftId, body };
+    this.composer.setError(undefined);
+    this.composer.setBusy(true);
+    const error = await this.reviewRequest(action);
+    if (this.composer.target !== t) return;
+    if (error) {
+      this.composer.setBusy(false);
+      this.composer.setError(error);
+      return;
+    }
+    this.closeComposer();
+  }
+
+  /** A button of a conversation: reply, resolve, or edit or delete a pending comment. */
+  private onThreadAction(cmd: string, el: HTMLElement): void {
+    const id = el.closest<HTMLElement>('.hs-thread')?.dataset.thread;
+    if (!id) return;
+    const draft = draftId(id);
+    switch (cmd) {
+      case 'replyThread':
+        this.openComposer({ kind: 'reply', threadId: id });
+        break;
+      case 'resolveThread': {
+        const resolved = el.dataset.resolved === 'true';
+        // A resolved conversation folds away; one opened again unfolds.
+        this.threadOpen.delete(id);
+        void this.reviewAction({ action: 'resolve', threadId: id, resolved });
+        break;
+      }
+      case 'editDraft': {
+        const d = this.drafts.find((x) => x.id === draft);
+        if (d) this.openComposer({ kind: 'edit', draftId: d.id, body: d.body });
+        break;
+      }
+      case 'deleteDraft':
+        if (draft) void this.reviewAction({ action: 'deleteDraft', id: draft });
+        break;
+    }
+  }
+
+  private toggleReview(open = !this.reviewPanel.open): void {
+    if (open && !this.pr) return;
+    if (open) {
+      this.reviewPanel.update(this.pr, this.reviewStatus, this.drafts);
+      this.reviewPanel.show();
+    } else {
+      this.reviewPanel.hide();
+    }
+    this.el.reviewButton.setAttribute('aria-expanded', String(open));
+    this.el.reviewButton.classList.toggle('on', open);
+  }
+
+  private async submitReview(event: ReviewEvent, body: string): Promise<void> {
+    this.reviewPanel.setBusy(true);
+    const error = await this.reviewRequest({ action: 'submitReview', event, body });
+    this.reviewPanel.setBusy(false);
+    if (error) {
+      this.reviewPanel.setError(error);
+      return;
+    }
+    this.reviewPanel.submitted();
+    this.toggleReview(false);
+    this.toast(event === 'approve' ? 'Approved' : event === 'requestChanges' ? 'Changes requested' : 'Review submitted');
+  }
+
+  /**
+   * Puts the handles on the pull request's changes: from where it branched off
+   * the branch it merges into to its head commit. Those are the lines comments go on.
+   */
+  private showPrChanges(): void {
+    const pr = this.pr;
+    const p = this.payload;
+    if (!pr || !p || p.error) return;
+    const head = this.stops.find((s) => this.isPrHead(s));
+    const what = pr.provider === 'gitlab' ? `!${pr.number}` : `#${pr.number}`;
+    if (!head) {
+      this.toast(
+        pr.headSha
+          ? `${what}'s newest commit (${pr.headSha.slice(0, 7)}) isn't on this timeline. Pull or fetch the branch to comment on it.`
+          : `Couldn't tell which commit ${what} is at.`,
+      );
+      return;
+    }
+    const level = this.prBaseLevel();
+    if (level >= 0 && level !== p.level) {
+      this.pendingLevel = true;
+      this.post({ type: 'setLevel', level, selection: [p.levels[level].sha, head.id] });
+      return;
+    }
+    const from = level >= 0 ? p.levels[level].sha : (this.base?.id ?? this.stops[0].id);
+    this.setSelection([from, head.id]);
+  }
+
+  /** Opens the file of a pending comment at its line, on the pull request's changes. */
+  private showDraft(id: string): void {
+    const d = this.drafts.find((x) => x.id === id);
+    if (!d) return;
+    if (!this.atPrChanges()) this.showPrChanges();
+    this.revealAt = { path: d.path, side: d.side, line: d.line };
+    if (this.file?.path !== d.path) {
+      this.file = { path: d.path };
+      this.list.setSelected(d.path);
+      this.requestTrack(d.path);
+      this.renderMarks();
+      this.saveState();
+    }
+    this.updatePane();
+  }
+
   /** Puts the file's review comments under their lines, and the rest (outdated, other versions) in a list above the diff. */
-  private renderComments(sides: Sides, newStop: Stop, oldText: string | undefined, newText: string | undefined): void {
+  private renderComments(sides: Sides, oldStop: Stop, newStop: Stop, oldText: string | undefined, newText: string | undefined): void {
     const diff = this.diff!;
     const show = this.payload?.showComments !== false && !this.commentsHidden;
     const threads = show ? this.threadsFor(sides.newPath, sides.oldPath) : [];
-    if (!threads.length) {
-      diff.setZones([]);
-      this.renderElsewhere([]);
-      return;
+    const zones: Zone[] = [];
+    let elsewhere: ReviewThread[] = [];
+    if (threads.length) {
+      const head = this.pr?.headSha;
+      const atHead = !!head && (newStop.kind === 'commit' ? (newStop.sha ?? newStop.id) === head : this.payload?.branch.sha === head);
+      const placement = placeThreads(threads, { oldPath: sides.oldPath, newPath: sides.newPath, oldText, newText, atHead, showOld: this.options.renderSideBySide });
+      zones.push(...placement.placed.map((p) => ({ side: p.side, afterLine: p.afterLine, node: this.threadNode(p.thread, p.moved) })));
+      elsewhere = placement.elsewhere;
     }
-    const head = this.pr?.headSha;
-    const atHead = !!head && (newStop.kind === 'commit' ? (newStop.sha ?? newStop.id) === head : this.payload?.branch.sha === head);
-    const placement = placeThreads(threads, { oldPath: sides.oldPath, newPath: sides.newPath, oldText, newText, atHead, showOld: this.options.renderSideBySide });
-    diff.setZones(placement.placed.map((p) => ({ side: p.side, afterLine: p.afterLine, node: this.threadNode(p.thread, p.moved) })));
-    this.renderElsewhere(placement.elsewhere);
+    // A new comment being written, below its line (when these handles can still take it).
+    const c = this.composer.target;
+    if (c?.kind === 'new' && c.target.path === (sides.newPath ?? sides.oldPath) && this.commentSides(sides, oldStop, newStop)[c.target.side]) {
+      zones.push({ side: c.target.side, afterLine: c.target.line, node: this.composerZone() });
+    }
+    diff.setZones(zones);
+    this.renderElsewhere(elsewhere);
+    if (this.focusComposer) {
+      this.focusComposer = false;
+      if (c) this.composer.focus();
+    }
+  }
+
+  private composerZoneNode?: HTMLElement;
+
+  /** The zone the box for a new comment sits in: always the same element, so Monaco keeps the zone while it's typed in. */
+  private composerZone(): HTMLElement {
+    if (!this.composerZoneNode) {
+      this.composerZoneNode = document.createElement('div');
+      this.composerZoneNode.className = 'hs-zone-content';
+    }
+    if (this.composer.el.parentElement !== this.composerZoneNode) this.composerZoneNode.replaceChildren(this.composer.el);
+    return this.composerZoneNode;
   }
 
   private renderElsewhere(threads: ReviewThread[]): void {
@@ -918,6 +1231,7 @@ export class BranchApp {
     const id = box?.dataset.thread;
     if (!box || !id) return;
     const t = [...this.threads.values()].flat().find((x) => x.id === id);
+    if (this.composer.target && box.querySelector('.hs-composer')) return;
     const open = t ? !this.isThreadOpen(t) : box.classList.contains('collapsed');
     this.threadOpen.set(id, open);
     box.classList.toggle('collapsed', !open);
@@ -1068,13 +1382,39 @@ export class BranchApp {
     const pr = this.pr;
     const el = this.el.pr;
     el.hidden = !pr;
-    if (!pr) return;
+    if (!pr) {
+      this.renderReviewButton();
+      return;
+    }
     const what = pr.provider === 'gitlab' ? 'Merge request' : 'Pull request';
     const icon = pr.state === 'merged' ? 'hsi-git-merge' : pr.state === 'closed' ? 'hsi-git-pull-request-closed' : pr.state === 'draft' ? 'hsi-git-pull-request-draft' : 'hsi-git-pull-request';
     const ref = pr.provider === 'gitlab' ? `!${pr.number}` : `#${pr.number}`;
+    const s = this.reviewStatus;
+    const verdict = reviewVerdict(s);
+    const verdictIcon = verdict === 'approved' ? '<span class="hsi hsi-check pr-verdict approved"></span>' : verdict === 'changesRequested' ? '<span class="hsi hsi-request-changes pr-verdict changes"></span>' : '';
     el.className = `pr-chip state-${pr.state}`;
-    el.innerHTML = `<span class="hsi ${icon}"></span><span class="pr-number">${escapeHtml(ref)}</span><span class="pr-title">${escapeHtml(pr.title)}</span>`;
-    el.title = `${what} ${ref}${pr.state !== 'open' ? ` (${pr.state})` : ''}: ${pr.title}\n${pr.author ? `by ${pr.author}, ` : ''}into ${pr.baseBranch}\nClick to open it in the browser`;
+    el.innerHTML = `<span class="hsi ${icon}"></span><span class="pr-number">${escapeHtml(ref)}</span><span class="pr-title">${escapeHtml(pr.title)}</span>${verdictIcon}${checksIconHtml(s?.checks, 'pr-checks')}`;
+    el.title = [
+      `${what} ${ref}${pr.state !== 'open' ? ` (${pr.state})` : ''}: ${pr.title}`,
+      `${pr.author ? `by ${pr.author}, ` : ''}into ${pr.baseBranch}`,
+      s?.checks ? checksText(s.checks) : '',
+      verdict === 'approved' ? 'Approved' : verdict === 'changesRequested' ? 'Changes requested' : '',
+      'Click to open it in the browser',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    this.renderReviewButton();
+  }
+
+  private renderReviewButton(): void {
+    const pr = this.pr;
+    const b = this.el.reviewButton;
+    b.hidden = !pr;
+    this.reviewPanel.update(pr, this.reviewStatus, this.drafts);
+    if (!pr) return;
+    const n = this.drafts.length;
+    b.innerHTML = `<span class="hsi hsi-comment-discussion"></span>Review${n ? `<span class="review-count">${n.toLocaleString()}</span>` : ''}`;
+    b.title = `${n ? `${plural(n, 'pending comment')}. ` : ''}Submit your review: comment, approve${pr.provider === 'github' ? ' or request changes' : ''} (Shift+R)`;
   }
 
   private toggleDir(p: string): void {
@@ -1167,6 +1507,7 @@ export class BranchApp {
       onEdit: (edits) => this.onEdit(edits),
       onSave: () => this.save(),
       onStage: (unstage, ranges) => this.stage(unstage, ranges),
+      onComment: (side, start, end) => this.startComment(side, start, end),
     });
     return this.diff;
   }
@@ -1194,6 +1535,7 @@ export class BranchApp {
     }
     const editable = this.canEdit(sides, oldStop, newStop);
     diff.setStaging(this.stageMode(sides, oldStop, newStop));
+    diff.setCommenting(this.commentSides(sides, oldStop, newStop));
     const oldId = `${oldStop.id}\0${sides.oldPath ?? ''}`;
     const newId = `${newStop.id}\0${sides.newPath ?? ''}`;
     const token = ++this.paneToken;
@@ -1211,10 +1553,16 @@ export class BranchApp {
       if (typed !== undefined) n = { ...n, text: typed };
       // Reveal the first change for new handles or another file, not when the same diff updates.
       const pair = `${oldId}\0${newId}`;
-      const reveal = pair !== this.shownPair ? 'first' : undefined;
+      let reveal: 'first' | number | undefined = pair !== this.shownPair ? 'first' : undefined;
       this.shownPair = pair;
+      const at = this.revealAt?.path === file.path ? this.revealAt : undefined;
+      if (at) {
+        this.revealAt = undefined;
+        if (at.side === 'new') reveal = at.line;
+        else setTimeout(() => this.diff?.revealLine('old', at.line), 250);
+      }
       diff.show({ id: oldId, result: o }, { id: newId, result: n }, reveal, editable);
-      this.renderComments(sides, newStop, o.text, n.text);
+      this.renderComments(sides, oldStop, newStop, o.text, n.text);
     });
   }
 
@@ -1242,6 +1590,7 @@ export class BranchApp {
       </div>
       <div class="pane-tools">
         ${track}
+        ${this.prChangesHtml()}
         ${this.commentsToggleHtml(sides)}
         ${this.editToolsHtml(sides)}
         ${this.viewedCheckHtml(e)}
@@ -1265,6 +1614,18 @@ export class BranchApp {
     const on = !this.commentsHidden;
     const what = threads.length === 1 ? '1 review comment' : `${threads.length.toLocaleString()} review comments`;
     return `<button class="comments-toggle${on ? ' on' : ''}" data-cmd="toggleComments" aria-pressed="${on}" title="${what} on this file. Click to ${on ? 'hide' : 'show'} them (M)"><span class="hsi hsi-comment-discussion"></span>${threads.length.toLocaleString()}</button><span class="sep"></span>`;
+  }
+
+  /** Puts the handles on the pull request's changes, where comments can be written. */
+  private prChangesHtml(): string {
+    const pr = this.pr;
+    if (!pr?.headSha) return '';
+    const on = this.atPrChanges();
+    const what = pr.provider === 'gitlab' ? 'merge request' : 'pull request';
+    const title = on
+      ? `Showing the ${what}'s changes. Hover a line and click + in the gutter (or select lines and right-click) to comment`
+      : `Show the ${what}'s changes, from where it branched to its newest commit, to comment on them`;
+    return `<button class="pr-changes${on ? ' on' : ''}" data-cmd="showPrChanges" aria-pressed="${on}" title="${escapeHtml(title)}"><span class="hsi hsi-git-pull-request"></span></button><span class="sep"></span>`;
   }
 
   private editToolsHtml(sides: Sides): string {
@@ -1369,7 +1730,7 @@ export class BranchApp {
       const l = p.levels[i];
       const name = l.branches[0] ?? l.shortSha;
       const cls = i === p.level ? 'level active' : i > p.level ? 'level above' : 'level inside';
-      const prBase = this.pr && l.branches.some((b) => b === this.pr!.baseBranch || b.endsWith(`/${this.pr!.baseBranch}`));
+      const prBase = i === this.prBaseLevel();
       const prNote = prBase ? `\nThe ${this.pr!.provider === 'gitlab' ? 'merge' : 'pull'} request merges into ${this.pr!.baseBranch}` : '';
       const title = `${l.branches.join(', ')}\nFork point ${l.shortSha}, ${plural(l.distance, 'commit')} back${prNote}\n${i === p.level ? 'The base on the left end' : 'Click to compare from here'}`;
       const prIcon = prBase ? '<span class="hsi hsi-git-pull-request chain-pr"></span>' : '';
@@ -1636,6 +1997,12 @@ export class BranchApp {
       case 'openPr':
         if (this.pr) this.post({ type: 'openUrl', url: this.pr.url });
         break;
+      case 'toggleReview':
+        this.toggleReview();
+        break;
+      case 'showPrChanges':
+        this.showPrChanges();
+        break;
       case 'focusOld':
         this.slider.focusHandle(orderSelection(this.stops, this.selection).oldHandle);
         break;
@@ -1673,6 +2040,7 @@ export class BranchApp {
     const cmd = el?.dataset.cmd;
     if (cmd === 'openUrl') this.post({ type: 'openUrl', url: el!.dataset.url ?? '' });
     else if (cmd === 'toggleThread') this.toggleThread(el!);
+    else if (cmd === 'replyThread' || cmd === 'resolveThread' || cmd === 'editDraft' || cmd === 'deleteDraft') this.onThreadAction(cmd, el!);
     else if (cmd) this.run(cmd);
   }
 
@@ -1762,12 +2130,16 @@ export class BranchApp {
       case 'r':
         this.run('reset');
         break;
+      case 'R':
+        this.toggleReview();
+        break;
       case '?':
         this.run('help');
         break;
       case 'Escape':
         this.card.hide();
         this.el.help.hidden = true;
+        if (this.reviewPanel.open) this.toggleReview(false);
         break;
       default:
         handled = false;

@@ -164,15 +164,54 @@ export class RemoteApiError extends Error {
   }
 }
 
-async function getJson(url: string, headers: Record<string, string>, o: LookupOptions, post?: unknown): Promise<unknown> {
-  const doFetch = o.fetch ?? (globalThis.fetch as unknown as Fetch);
-  const init = post === undefined ? {} : { method: 'POST', body: JSON.stringify(post), headers: { ...headers, 'Content-Type': 'application/json' } };
-  const res = await doFetch(url, { headers, ...init, signal: AbortSignal.timeout(o.timeoutMs ?? 8000) });
-  if (!res.ok) throw new RemoteApiError(`${new URL(url).host} answered ${res.status}`, res.status);
-  return res.json();
+/** What an API said went wrong: GitHub's and GitLab's `message`, and GitHub's list of `errors`. */
+async function errorDetail(res: { json(): Promise<unknown> }): Promise<string> {
+  try {
+    const body = (await res.json()) as { message?: unknown; error?: unknown; errors?: unknown };
+    const parts: string[] = [];
+    const add = (v: unknown) => {
+      if (typeof v === 'string' && v.trim()) parts.push(v.trim());
+      else if (Array.isArray(v)) v.forEach(add);
+      else if (v && typeof v === 'object') {
+        const o = v as { message?: unknown };
+        if (typeof o.message === 'string') add(o.message);
+        else for (const [k, x] of Object.entries(v)) add(Array.isArray(x) ? x.map((y) => `${k} ${String(y)}`) : x);
+      }
+    };
+    add(body?.message ?? body?.error);
+    add(body?.errors);
+    return [...new Set(parts)].join('; ');
+  } catch {
+    return '';
+  }
 }
 
-function githubHeaders(token: string | undefined): Record<string, string> {
+/** Sends a request to a REST or GraphQL API and reads its JSON answer (undefined when it has none). */
+export async function request(
+  url: string,
+  headers: Record<string, string>,
+  o: LookupOptions,
+  send?: { method?: string; body?: unknown },
+): Promise<unknown> {
+  const doFetch = o.fetch ?? (globalThis.fetch as unknown as Fetch);
+  const method = send?.method ?? (send?.body === undefined ? 'GET' : 'POST');
+  const init =
+    send?.body === undefined
+      ? { method, headers }
+      : { method, body: JSON.stringify(send.body), headers: { ...headers, 'Content-Type': 'application/json' } };
+  const res = await doFetch(url, { ...init, signal: AbortSignal.timeout(o.timeoutMs ?? (method === 'GET' ? 8000 : 20000)) });
+  if (!res.ok) {
+    const detail = method === 'GET' ? '' : await errorDetail(res);
+    throw new RemoteApiError(`${new URL(url).host} answered ${res.status}${detail ? `: ${detail}` : ''}`, res.status);
+  }
+  return res.json().catch(() => undefined);
+}
+
+async function getJson(url: string, headers: Record<string, string>, o: LookupOptions, post?: unknown): Promise<unknown> {
+  return request(url, headers, o, post === undefined ? undefined : { body: post });
+}
+
+export function githubHeaders(token: string | undefined): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -182,14 +221,14 @@ function githubHeaders(token: string | undefined): Record<string, string> {
   return headers;
 }
 
-function gitlabHeaders(token: string | undefined): Record<string, string> {
+export function gitlabHeaders(token: string | undefined): Record<string, string> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (token) headers['PRIVATE-TOKEN'] = token;
   return headers;
 }
 
 /** Pages of a REST list, up to `maxPages` of 100. */
-async function getPages<T>(url: string, headers: Record<string, string>, o: LookupOptions, maxPages = 10): Promise<T[]> {
+export async function getPages<T>(url: string, headers: Record<string, string>, o: LookupOptions, maxPages = 10): Promise<T[]> {
   const out: T[] = [];
   for (let page = 1; page <= maxPages; page++) {
     const items = (await getJson(`${url}${url.includes('?') ? '&' : '?'}per_page=100&page=${page}`, headers, o)) as T[];
@@ -335,7 +374,7 @@ export async function fetchReviewThreads(repo: RemoteRepo, pr: PullRequestInfo, 
   }
   const url = `${repo.apiUrl}/repos/${repo.path}/pulls/${pr.number}/comments`;
   const comments = await getPages<GitHubReviewComment>(url, githubHeaders(o.token), o);
-  const resolved = o.token ? await githubResolved(repo, pr.number, o).catch(() => undefined) : undefined;
+  const info = o.token ? await githubThreadInfo(repo, pr.number, o).catch(() => undefined) : undefined;
   const roots = comments.filter((c) => !c.in_reply_to_id);
   const replies = new Map<number, GitHubReviewComment[]>();
   for (const c of comments) if (c.in_reply_to_id) replies.set(c.in_reply_to_id, [...(replies.get(c.in_reply_to_id) ?? []), c]);
@@ -343,6 +382,7 @@ export async function fetchReviewThreads(repo: RemoteRepo, pr: PullRequestInfo, 
   return roots.map((c) => {
     const onFile = c.subject_type === 'file';
     const thread = [c, ...(replies.get(c.id) ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const t = info?.get(c.id);
     return {
       id: `github:${c.id}`,
       path: c.path,
@@ -353,7 +393,9 @@ export async function fetchReviewThreads(repo: RemoteRepo, pr: PullRequestInfo, 
       anchor: onFile ? undefined : hunkAnchor(c.diff_hunk),
       onFile: onFile || undefined,
       outdated: !onFile && c.line == null ? true : undefined,
-      resolved: resolved?.has(c.id) || undefined,
+      resolved: t?.isResolved || undefined,
+      canResolve: t ? true : undefined,
+      nodeId: t?.id,
       url: c.html_url,
       comments: thread.map(toComment),
     };
@@ -379,6 +421,7 @@ function gitlabThread(d: GitLabDiscussion, pr: PullRequestInfo): ReviewThread | 
     startLine: startLine !== line ? startLine : undefined,
     outdated: pos.head_sha && pr.headSha && pos.head_sha !== pr.headSha ? true : undefined,
     resolved: resolvable.length && resolvable.every((n) => n.resolved) ? true : undefined,
+    canResolve: resolvable.length ? true : undefined,
     url: `${pr.url}#note_${first.id}`,
     comments: notes.map((n) => ({ author: n.author?.username ?? 'ghost', body: n.body ?? '', createdAt: n.created_at, url: `${pr.url}#note_${n.id}` })),
   };
@@ -390,7 +433,7 @@ function graphqlUrl(repo: RemoteRepo): string {
   return repo.apiUrl === 'https://api.github.com' ? 'https://api.github.com/graphql' : repo.apiUrl.replace(/\/v3$/, '/graphql');
 }
 
-async function graphql<T>(repo: RemoteRepo, query: string, variables: Record<string, unknown>, o: LookupOptions): Promise<T> {
+export async function graphql<T>(repo: RemoteRepo, query: string, variables: Record<string, unknown>, o: LookupOptions): Promise<T> {
   if (!o.token) throw new RemoteApiError('GitHub needs a sign-in for this', 401);
   const res = (await getJson(graphqlUrl(repo), githubHeaders(o.token), o, { query, variables })) as { data?: T; errors?: { message?: string }[] };
   if (res.errors?.length || !res.data) throw new RemoteApiError(res.errors?.[0]?.message ?? 'GitHub sent no data', 200);
@@ -432,11 +475,11 @@ async function pullRequestPages<T, Extra = unknown>(
   return { nodes, extra };
 }
 
-/** Ids of the first comments of a pull request's resolved review threads. */
-async function githubResolved(repo: RemoteRepo, number: number, o: LookupOptions): Promise<Set<number>> {
-  type Thread = { isResolved: boolean; comments: { nodes: { databaseId: number | null }[] } };
-  const { nodes } = await pullRequestPages<Thread>(repo, number, 'reviewThreads($PAGE) { nodes { isResolved comments(first: 1) { nodes { databaseId } } } pageInfo { hasNextPage endCursor } }', o, 10);
-  return new Set(nodes.filter((t) => t.isResolved).map((t) => t.comments.nodes[0]?.databaseId ?? -1));
+/** A pull request's review threads by the id of their first comment: GraphQL id, and whether resolved. */
+async function githubThreadInfo(repo: RemoteRepo, number: number, o: LookupOptions): Promise<Map<number, { id: string; isResolved: boolean }>> {
+  type Thread = { id: string; isResolved: boolean; comments: { nodes: { databaseId: number | null }[] } };
+  const { nodes } = await pullRequestPages<Thread>(repo, number, 'reviewThreads($PAGE) { nodes { id isResolved comments(first: 1) { nodes { databaseId } } } pageInfo { hasNextPage endCursor } }', o, 10);
+  return new Map(nodes.map((t) => [t.comments.nodes[0]?.databaseId ?? -1, { id: t.id, isResolved: t.isResolved }]));
 }
 
 /** Which of a pull request's files the signed-in user has marked as viewed on GitHub, and the pull request's GraphQL id. */

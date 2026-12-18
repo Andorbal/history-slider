@@ -18,6 +18,7 @@ import {
   type HostOptions,
   type RemoteRepo,
 } from './remote';
+import { fetchReviewStatus, linePair, postComment, postReply, setThreadResolved, submitReview, unapprove, type DiffRefs, type LinePair, type PositionLookup } from './reviewApi';
 import { revisionUri } from './revisionProvider';
 import {
   DEFAULT_FILTERS,
@@ -25,17 +26,22 @@ import {
   type BranchInitPayload,
   type BranchPanelState,
   type BranchWebviewMessage,
+  type DraftComment,
   type FilterState,
   type MenuAction,
   type PullRequestInfo,
   type RemoteInfo,
   type RemoteViewed,
   type RemoteViewedState,
+  type ReviewAction,
+  type ReviewStatus,
   type ReviewThread,
   type RowContext,
   type ViewedFiles,
 } from './shared/branchProtocol';
 import { BUILD_ID } from './shared/build';
+import { runGitText } from './git';
+import { parseHunks } from './staging';
 import { STAGED_ID, WORKING_ID, type ContentResult } from './shared/protocol';
 import { makeNonce, webviewHtml } from './webviewHtml';
 import { EditQueue, openDocument, stageWorkingCopy } from './workingCopy';
@@ -43,6 +49,7 @@ import { EditQueue, openDocument, stageWorkingCopy } from './workingCopy';
 export const BRANCH_VIEW_TYPE = 'historySlider.branch';
 const FILTERS_KEY = 'historySlider.branchFilters';
 const VIEWED_KEY = 'historySlider.viewed';
+const DRAFTS_KEY = 'historySlider.reviewDrafts';
 export const GITLAB_TOKEN_KEY = 'historySlider.gitlabToken';
 
 /** What the file list's context menu can do: the webview's actions, and those the extension does itself. */
@@ -120,6 +127,9 @@ export class BranchPanel {
   private threads: ReviewThread[] = [];
   private prViewed?: { id: string; files: Record<string, RemoteViewed> };
   private syncWarned = false;
+  /** Reviewers, checks and description of the pull request, and (GitLab) the commits its diff is between. */
+  private status?: ReviewStatus;
+  private diffRefs?: DiffRefs;
   /** Edits to working copies from the diff, applied to their documents in order. */
   private readonly edits = new EditQueue();
   private readonly docTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -287,6 +297,9 @@ export class BranchPanel {
         }
         case 'syncViewed':
           await this.syncViewed(m.mark, m.unmark, m.seen);
+          break;
+        case 'review':
+          await this.review(m);
           break;
         case 'track': {
           const h = this.history;
@@ -456,6 +469,8 @@ export class BranchPanel {
       this.prRepo = undefined;
       this.threads = [];
       this.prViewed = undefined;
+      this.status = undefined;
+      this.diffRefs = undefined;
     }
     this.post({
       type: 'init',
@@ -526,13 +541,16 @@ export class BranchPanel {
     if (!found || !foundIn) return;
     // Comments and viewed files are extras: without them (signed out, offline) the panel works the same.
     const token = await this.token(foundIn);
-    const [threads, viewed] = await Promise.all([
+    const [threads, viewed, status] = await Promise.all([
       config().get('showReviewComments', true) ? fetchReviewThreads(foundIn, found, { token }).catch(() => []) : [],
       this.canSyncViewed(found, foundIn, token) ? fetchViewedFiles(foundIn, found.number, { token }).catch(() => undefined) : undefined,
+      fetchReviewStatus(foundIn, found, { token }).catch(() => undefined),
     ]);
     if (seq !== this.prLookup || h !== this.history || this.disposed) return;
     this.threads = threads;
     this.prViewed = viewed;
+    this.status = status?.status;
+    this.diffRefs = status?.refs;
     await this.sendReview();
   }
 
@@ -541,7 +559,11 @@ export class BranchPanel {
     this.prRepo = repo;
     this.threads = [];
     this.prViewed = undefined;
+    this.status = undefined;
+    this.diffRefs = undefined;
     this.post({ type: 'pullRequest', pr });
+    this.post({ type: 'reviewStatus', status: undefined });
+    this.post({ type: 'drafts', drafts: pr ? this.drafts(pr) : [] });
   }
 
   /** Viewed files are synced with an open pull request on GitHub, when signed in (GitHub only says what the signed-in user viewed). */
@@ -556,7 +578,183 @@ export class BranchPanel {
     this.post({ type: 'pullRequest', pr });
     if (!h || !pr) return;
     this.post({ type: 'reviewThreads', threads: config().get('showReviewComments', true) ? this.threads : [] });
+    this.post({ type: 'drafts', drafts: this.drafts(pr) });
+    this.post({ type: 'reviewStatus', status: this.status });
     this.post({ type: 'remoteViewed', state: await this.remoteViewedState(h, pr) });
+  }
+
+  // ---- writing the review ----
+
+  private draftsKey(pr: PullRequestInfo): string {
+    return `${DRAFTS_KEY}\0${pr.url}`;
+  }
+
+  /** The comments of the review being written here, kept in the workspace until it's submitted. */
+  private drafts(pr: PullRequestInfo): DraftComment[] {
+    return this.context.workspaceState.get<DraftComment[]>(this.draftsKey(pr)) ?? [];
+  }
+
+  private async saveDrafts(pr: PullRequestInfo, drafts: DraftComment[]): Promise<void> {
+    await this.context.workspaceState.update(this.draftsKey(pr), drafts.length ? drafts : undefined);
+    if (pr === this.pr) this.post({ type: 'drafts', drafts });
+  }
+
+  /** Runs a review action from the panel and tells it how that went, so it can keep what was typed when it fails. */
+  private async review(m: { requestId: number } & ReviewAction): Promise<void> {
+    let error: string | undefined;
+    try {
+      await this.doReview(m);
+    } catch (err) {
+      error = this.reviewError(err);
+    }
+    this.post({ type: 'reviewDone', requestId: m.requestId, error });
+  }
+
+  private reviewError(err: unknown): string {
+    const e = err as Error & { status?: number };
+    const repo = this.prRepo;
+    let message = e.message || String(err);
+    if (/did not consent|cancel/i.test(message)) return `Sign in to ${repo ? PROVIDER_LABEL[repo.provider] : 'GitHub'} to write reviews`;
+    if (repo?.provider === 'gitlab' && (e.status === 401 || e.status === 403)) {
+      message += '. Writing needs a GitLab token with the api scope: run History Slider: Set GitLab Access Token';
+    } else if (repo?.provider === 'github' && (e.status === 403 || e.status === 404)) {
+      message += '. Check that your GitHub account can write to this repository';
+    }
+    return message;
+  }
+
+  private async doReview(m: ReviewAction): Promise<void> {
+    const pr = this.pr;
+    const repo = this.prRepo;
+    if (!pr || !repo) throw new Error('This branch has no pull request to review');
+    switch (m.action) {
+      case 'addComment': {
+        if (!m.body.trim()) throw new Error('The comment is empty');
+        if (!m.now) {
+          const draft: DraftComment = { ...m.target, id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, body: m.body, createdAt: new Date().toISOString() };
+          await this.saveDrafts(pr, [...this.drafts(pr), draft]);
+          return;
+        }
+        await postComment(repo, pr, m.target, m.body, { token: await this.writeToken(repo) }, this.positionLookup(repo, pr));
+        await this.refreshReview();
+        return;
+      }
+      case 'editDraft':
+        if (!m.body.trim()) throw new Error('The comment is empty');
+        await this.saveDrafts(pr, this.drafts(pr).map((d) => (d.id === m.id ? { ...d, body: m.body } : d)));
+        return;
+      case 'deleteDraft':
+        await this.saveDrafts(pr, this.drafts(pr).filter((d) => d.id !== m.id));
+        return;
+      case 'discardDrafts':
+        await this.saveDrafts(pr, []);
+        return;
+      case 'reply':
+        if (!m.body.trim()) throw new Error('The reply is empty');
+        await postReply(repo, pr, m.threadId, m.body, { token: await this.writeToken(repo) });
+        await this.refreshReview();
+        return;
+      case 'resolve': {
+        const token = await this.writeToken(repo);
+        let thread = this.threads.find((t) => t.id === m.threadId);
+        // Signed in only now: GitHub's thread ids come with a sign-in.
+        if (repo.provider === 'github' && thread && !thread.nodeId) {
+          this.threads = await fetchReviewThreads(repo, pr, { token });
+          thread = this.threads.find((t) => t.id === m.threadId);
+        }
+        if (!thread) throw new Error('That conversation is gone');
+        await setThreadResolved(repo, pr, thread, m.resolved, { token });
+        await this.refreshReview();
+        return;
+      }
+      case 'submitReview': {
+        const token = await this.writeToken(repo);
+        let left = this.drafts(pr);
+        try {
+          await submitReview(
+            repo,
+            pr,
+            { event: m.event, body: m.body, drafts: left, position: this.positionLookup(repo, pr), onPosted: (id) => (left = left.filter((d) => d.id !== id)) },
+            { token },
+          );
+        } finally {
+          await this.saveDrafts(pr, left);
+          await this.refreshReview();
+        }
+        return;
+      }
+      case 'unapprove':
+        await unapprove(repo, pr, { token: await this.writeToken(repo) });
+        await this.refreshReview();
+        return;
+    }
+  }
+
+  /** Reads the review comments and status again after writing to them. */
+  private async refreshReview(): Promise<void> {
+    const pr = this.pr;
+    const repo = this.prRepo;
+    if (!pr || !repo) return;
+    const token = await this.token(repo);
+    const [threads, status] = await Promise.all([
+      config().get('showReviewComments', true) ? fetchReviewThreads(repo, pr, { token }).catch(() => this.threads) : this.threads,
+      fetchReviewStatus(repo, pr, { token }).catch(() => undefined),
+    ]);
+    if (pr !== this.pr) return;
+    this.threads = threads;
+    if (status) {
+      this.status = status.status;
+      this.diffRefs = status.refs ?? this.diffRefs;
+    }
+    await this.sendReview();
+  }
+
+  /**
+   * GitLab places a comment by its line on both sides of the merge request's
+   * diff (just one side for an added or removed line), so the other side's
+   * line comes from git. Without the base commit, only the side's own line is sent.
+   */
+  private positionLookup(repo: RemoteRepo, pr: PullRequestInfo): PositionLookup | undefined {
+    if (repo.provider !== 'gitlab') return undefined;
+    return async (t) => {
+      let refs = this.diffRefs;
+      if (!refs) {
+        refs = (await fetchReviewStatus(repo, pr, { token: await this.token(repo) })).refs;
+        this.diffRefs = refs;
+      }
+      if (!refs) throw new Error('GitLab didn’t say which commits the merge request’s diff is between');
+      let lines: LinePair = t.side === 'new' ? { newLine: t.line } : { oldLine: t.line };
+      const h = this.history;
+      if (h) {
+        const paths = [...new Set([t.oldPath ?? t.path, t.path])];
+        try {
+          const diff = await runGitText(h.options.git, ['diff', '--no-color', '--no-ext-diff', '-U0', '-M', refs.baseSha, refs.headSha, '--', ...paths], this.root);
+          lines = linePair(parseHunks(diff), t.side, t.line);
+        } catch {
+          // The base commit isn't here (not fetched): GitLab may still find the line.
+        }
+      }
+      return { refs, lines };
+    };
+  }
+
+  /** A token that can write: asks to sign in to GitHub, or for a GitLab token, when there is none. */
+  private async writeToken(repo: RemoteRepo): Promise<string> {
+    if (repo.provider === 'gitlab') {
+      const stored = await this.token(repo);
+      if (stored) return stored;
+      const pick = await vscode.window.showWarningMessage(
+        `History Slider: writing to merge requests on ${repo.host} needs a GitLab access token with the api scope.`,
+        'Set GitLab Access Token',
+      );
+      if (pick) await vscode.commands.executeCommand('historySlider.setGitLabToken');
+      const token = await this.token(repo);
+      if (!token) throw new Error(`No GitLab access token for ${repo.host}`);
+      return token;
+    }
+    const providerId = repo.host === 'github.com' ? 'github' : 'github-enterprise';
+    const session = await vscode.authentication.getSession(providerId, ['repo'], { createIfNone: true });
+    return session.accessToken;
   }
 
   private syncedKey(branch: string, pr: PullRequestInfo): string {

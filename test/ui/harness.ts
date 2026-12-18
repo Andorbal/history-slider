@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
 import * as path from 'path';
-import type { PullRequestInfo, RemoteInfo, RemoteViewedState, ReviewThread, ViewedFiles } from '../../src/shared/branchProtocol';
+import type { PullRequestInfo, RemoteInfo, RemoteViewedState, ReviewStatus, ReviewThread, ViewedFiles } from '../../src/shared/branchProtocol';
 import type { DiffOptions } from '../../src/shared/protocol';
 import { webviewHtml } from '../../src/webviewHtml';
 import { buildBranchFixture } from './branchFixture';
@@ -24,6 +24,10 @@ export interface Scenario {
   threads?: ReviewThread[];
   /** Branch view: the pull request's files viewed on GitHub, sent after it. */
   remoteViewed?: RemoteViewedState;
+  /** Branch view: the pull request's reviewers, checks and description, sent after it. */
+  reviewStatus?: ReviewStatus;
+  /** Branch view: the host fails review submissions (and single comments) with this error. */
+  reviewError?: string;
   theme?: keyof typeof THEMES;
   fixture?: FixtureOptions;
   /** Makes the host answer init with this error. */

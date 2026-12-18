@@ -11,14 +11,68 @@
   const viewedByBranch = {};
   if (scenario.viewed) viewedByBranch[fx.init.branch.ref] = scenario.viewed;
   /** The init payload as the extension sends it, with the branch's viewed files, its remote and, after it, its pull request. */
+  // The pull request's review as the host would keep it: its threads on the provider, and the pending comments.
+  let threads = JSON.parse(JSON.stringify(scenario.threads || []));
+  let drafts = [];
+  let draftSeq = 0;
+  const reviews = [];
   function sendInit(payload, delay) {
     const full = { ...payload, viewed: viewedByBranch[payload.branch.ref], remote: scenario.remote };
     reply({ type: 'init', payload: full }, delay);
     if (scenario.pr && !payload.error) {
       reply({ type: 'pullRequest', pr: scenario.pr }, delay + 20);
-      if (scenario.threads) reply({ type: 'reviewThreads', threads: scenario.threads }, delay + 25);
+      reply({ type: 'drafts', drafts }, delay + 21);
+      if (scenario.threads) reply({ type: 'reviewThreads', threads }, delay + 25);
+      if (scenario.reviewStatus) reply({ type: 'reviewStatus', status: scenario.reviewStatus }, delay + 27);
       if (scenario.remoteViewed) reply({ type: 'remoteViewed', state: JSON.parse(JSON.stringify(scenario.remoteViewed)) }, delay + 30);
     }
+  }
+
+  /** Does what the extension does with a review action, then answers it (with scenario.reviewError, when set). */
+  function review(m) {
+    reviews.push(m);
+    const done = (error) => reply({ type: 'reviewDone', requestId: m.requestId, error }, 15);
+    if (scenario.reviewError && (m.action === 'submitReview' || (m.action === 'addComment' && m.now))) return done(scenario.reviewError);
+    const comment = (body) => ({ author: 'me', body, createdAt: '2024-02-01T10:00:00Z' });
+    switch (m.action) {
+      case 'addComment':
+        if (m.now) {
+          const t = m.target;
+          threads.push({ id: `github:${100 + threads.length}`, path: t.side === 'old' ? t.oldPath || t.path : t.path, side: t.side, line: t.line, startLine: t.startLine, anchor: t.anchor, canResolve: true, url: 'https://github.com/acme/demo/pull/42#new', comments: [comment(m.body)] });
+          reply({ type: 'reviewThreads', threads });
+        } else {
+          drafts = [...drafts, { ...m.target, id: `d${++draftSeq}`, body: m.body, createdAt: '2024-02-01T10:00:00Z' }];
+          reply({ type: 'drafts', drafts });
+        }
+        break;
+      case 'editDraft':
+        drafts = drafts.map((d) => (d.id === m.id ? { ...d, body: m.body } : d));
+        reply({ type: 'drafts', drafts });
+        break;
+      case 'deleteDraft':
+        drafts = drafts.filter((d) => d.id !== m.id);
+        reply({ type: 'drafts', drafts });
+        break;
+      case 'discardDrafts':
+        drafts = [];
+        reply({ type: 'drafts', drafts });
+        break;
+      case 'reply':
+        threads = threads.map((t) => (t.id === m.threadId ? { ...t, comments: [...t.comments, comment(m.body)] } : t));
+        reply({ type: 'reviewThreads', threads });
+        break;
+      case 'resolve':
+        threads = threads.map((t) => (t.id === m.threadId ? { ...t, resolved: m.resolved || undefined } : t));
+        reply({ type: 'reviewThreads', threads });
+        break;
+      case 'submitReview':
+        for (const d of drafts) threads.push({ id: `github:${100 + threads.length}`, path: d.path, side: d.side, line: d.line, anchor: d.anchor, canResolve: true, url: 'u', comments: [comment(d.body)] });
+        drafts = [];
+        reply({ type: 'drafts', drafts });
+        reply({ type: 'reviewThreads', threads });
+        break;
+    }
+    done();
   }
   // The working copies as VS Code's documents have them after edits from the panel, by path.
   const working = {};
@@ -143,6 +197,8 @@
     send: (msg) => reply(msg),
     state: () => state,
     viewed: (ref) => viewedByBranch[ref || fx.init.branch.ref],
+    reviews: () => reviews,
+    drafts: () => drafts,
     working: (path) => (path in working ? working[path] : content('::working', path).text),
   };
 
@@ -180,6 +236,9 @@
           break;
         case 'saveViewed':
           viewedByBranch[m.branch] = m.viewed;
+          break;
+        case 'review':
+          review(m);
           break;
         case 'track':
           reply({ type: 'track', path: m.path, touches: track(m.path) }, 5);

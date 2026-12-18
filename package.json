@@ -478,7 +478,7 @@
         "historySlider.showReviewComments": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Show the review comments of the branch's pull request (GitHub) or merge request (GitLab) in the Branch History Slider's diff, under the lines they are on. Needs `#historySlider.lookUpPullRequests#`."
+          "markdownDescription": "Show the review comments of the branch's pull request (GitHub) or merge request (GitLab) in the Branch History Slider's diff, under the lines they are on, where you can also write new ones, reply and resolve. Needs `#historySlider.lookUpPullRequests#`."
         },
         "historySlider.syncViewedWithGitHub": {
           "type": "boolean",

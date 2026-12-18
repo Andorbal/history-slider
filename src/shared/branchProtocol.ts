@@ -215,9 +215,83 @@ export interface ReviewThread {
   /** The lines it was written on have changed since. */
   outdated?: boolean;
   resolved?: boolean;
+  /** It can be resolved (or unresolved) from here: GitHub's needs a sign-in, GitLab's must be resolvable. */
+  canResolve?: boolean;
+  /** GitHub's GraphQL id of the thread, for resolving it. */
+  nodeId?: string;
+  /** A comment of the review being written here, not sent yet (see DraftComment). */
+  pending?: boolean;
   url: string;
   comments: ReviewComment[];
 }
+
+/** Where a new review comment goes: a line (or lines) of one side of the pull request's diff. */
+export interface CommentTarget {
+  /** The file's path on the new side, and on the old side when it was renamed. */
+  path: string;
+  oldPath?: string;
+  /** The pull request's head (new) or base (old) version of the file. */
+  side: 'new' | 'old';
+  /** 1-based line on that side; the last one for a comment on several lines. */
+  line: number;
+  /** The first line, for a comment on several lines. */
+  startLine?: number;
+  /** The text of the line, to find it again after the file changes. */
+  anchor?: string;
+  /** The commit it was written on: the pull request's head at the time. */
+  commitId: string;
+}
+
+/** A comment of the review being written here, kept until the review is submitted (or discarded). */
+export interface DraftComment extends CommentTarget {
+  id: string;
+  body: string;
+  /** ISO date. */
+  createdAt: string;
+}
+
+/** How someone has reviewed the pull request: their latest verdict, or that they were asked to. */
+export interface ReviewerState {
+  author: string;
+  state: 'approved' | 'changesRequested' | 'commented' | 'dismissed' | 'requested';
+  url?: string;
+}
+
+export interface CheckRun {
+  name: string;
+  state: 'success' | 'failure' | 'pending' | 'skipped';
+  url?: string;
+}
+
+/** The CI checks of the pull request's head commit. */
+export interface ChecksSummary {
+  state: 'success' | 'failure' | 'pending';
+  runs: CheckRun[];
+  /** The page that lists them. */
+  url?: string;
+}
+
+/** What the review panel shows and offers, beyond the pull request itself. */
+export interface ReviewStatus {
+  /** The signed-in user, when known. */
+  viewer?: string;
+  /** The signed-in user opened the pull request, so can't approve it or request changes on GitHub. */
+  isAuthor?: boolean;
+  reviewers: ReviewerState[];
+  checks?: ChecksSummary;
+  /** The pull request's description (Markdown). */
+  description?: string;
+  /** GitLab: how many approvals it needs, and how many are still missing. */
+  approvalsRequired?: number;
+  approvalsLeft?: number;
+  /** GitLab: the signed-in user has approved it, so can revoke that. */
+  approvedByViewer?: boolean;
+  /** Whether Request changes is offered (GitHub) and Revoke approval (GitLab). */
+  canRequestChanges: boolean;
+  canUnapprove: boolean;
+}
+
+export type ReviewEvent = 'comment' | 'approve' | 'requestChanges';
 
 export type ListMode = 'tree' | 'list';
 export type SortMode = 'path' | 'size' | 'kind';
@@ -303,7 +377,27 @@ export type BranchHostMessage =
   /** The pull request's review comments. */
   | { type: 'reviewThreads'; threads: ReviewThread[] }
   /** The pull request's files marked as viewed on GitHub; missing when they aren't synced. */
-  | { type: 'remoteViewed'; state?: RemoteViewedState };
+  | { type: 'remoteViewed'; state?: RemoteViewedState }
+  /** The comments of the review being written here. */
+  | { type: 'drafts'; drafts: DraftComment[] }
+  /** Reviewers, checks and description of the pull request; missing while unknown. */
+  | { type: 'reviewStatus'; status?: ReviewStatus }
+  /** A review action (see ReviewAction) finished, or failed with `error`. */
+  | { type: 'reviewDone'; requestId: number; error?: string };
+
+/** What the panel can ask the host to do with the pull request's review. Each is answered with reviewDone. */
+export type ReviewAction =
+  /** A new comment: posted now, or added to the pending review. */
+  | { action: 'addComment'; target: CommentTarget; body: string; now: boolean }
+  | { action: 'editDraft'; id: string; body: string }
+  | { action: 'deleteDraft'; id: string }
+  | { action: 'discardDrafts' }
+  | { action: 'reply'; threadId: string; body: string }
+  | { action: 'resolve'; threadId: string; resolved: boolean }
+  /** Submits the review, with the pending comments. */
+  | { action: 'submitReview'; event: ReviewEvent; body: string }
+  /** GitLab: take back an approval. */
+  | { action: 'unapprove' };
 
 export type BranchWebviewMessage =
   | { type: 'ready' }
@@ -335,6 +429,8 @@ export type BranchWebviewMessage =
    * the files this panel took its state from, to remember as synced.
    */
   | { type: 'syncViewed'; mark: string[]; unmark: string[]; seen: Record<string, boolean> }
+  /** Write to the pull request's review (see ReviewAction). */
+  | ({ type: 'review'; requestId: number } & ReviewAction)
   | { type: 'reloadWindow' };
 
 /** What the branch webview persists, used to restore the panel after a reload. */

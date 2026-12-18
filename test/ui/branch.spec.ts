@@ -655,3 +655,189 @@ test('files marked as viewed sync with GitHub’s Viewed checkboxes both ways', 
   expect((await sent(page)).filter((m) => m.type === 'syncViewed')[1]).toEqual({ type: 'syncViewed', mark: [], unmark: [guide], seen: {} });
   expect(problems).toEqual([]);
 });
+
+// ---- writing reviews ----
+
+const STATUS = {
+  viewer: 'me',
+  reviewers: [
+    { author: 'grace', state: 'approved' as const },
+    { author: 'linus', state: 'requested' as const },
+  ],
+  checks: {
+    state: 'failure' as const,
+    runs: [
+      { name: 'build', state: 'failure' as const, url: 'https://ci.example.com/1' },
+      { name: 'lint', state: 'success' as const },
+    ],
+    url: 'https://github.com/acme/demo/pull/42/checks',
+  },
+  description: 'Moves the sources into **packages/core**.',
+  canRequestChanges: true,
+  canUnapprove: false,
+};
+
+const hostReviews = (page: Page) => page.evaluate(() => (window as unknown as { __host: { reviews(): Record<string, unknown>[] } }).__host.reviews());
+
+/** Hovers a line of one side of the diff and clicks the + in its gutter. */
+async function commentOn(page: Page, side: 'original' | 'modified', text: string) {
+  const line = page.locator(`.editor.${side} .view-line`, { hasText: text }).first();
+  await line.hover();
+  const box = (await line.boundingBox())!;
+  const glyph = page.locator(`.editor.${side} .hs-comment-glyph`);
+  await expect(glyph).toHaveCount(1);
+  const g = (await glyph.boundingBox())!;
+  expect(Math.abs(g.y + g.height / 2 - (box.y + box.height / 2))).toBeLessThan(box.height);
+  await glyph.click();
+}
+
+test('a review: comments on lines go into it, then it is submitted with a verdict', async ({ page }) => {
+  const problems = await open(page, { pr: PR, remote: REMOTE, reviewStatus: STATUS });
+  await settled(page);
+  // The chip shows the checks failing and the approval; the Review button opens the panel.
+  await expect(page.locator('.pr-chip .checks-failure')).toBeVisible();
+  await expect(page.locator('.pr-chip .pr-verdict.approved')).toBeVisible();
+  await expect(page.locator('.pr-chip')).toHaveAttribute('title', /1 check failing/);
+  await expect(page.locator('.review-button')).toHaveText('Review');
+
+  await row(page, 'guide.md').click();
+  // The new handle is on the pull request's head, so its lines take comments; the old one isn't on its base (main).
+  await expect.poll(() => debug(page, (d) => (d as unknown as { commenting(): unknown }).commenting())).toEqual({ old: false, new: true });
+  await commentOn(page, 'modified', 'line(2);');
+  const composer = page.locator('.hs-zone .hs-composer');
+  await expect(composer).toBeVisible();
+  await expect(composer.locator('.hs-composer-where')).toHaveText('Comment on line 5');
+  await expect(composer.locator('textarea')).toBeFocused();
+  // Keys typed in the box stay in it: "m" doesn't hide the comments, "r" doesn't reset the handles.
+  await page.keyboard.type('Rename me, maybe');
+  await expect(composer).toBeVisible();
+  await composer.locator('[data-composer="suggest"]').click();
+  await expect(composer.locator('textarea')).toHaveValue('Rename me, maybe\n```suggestion\n  line(2);\n```\n');
+  await composer.locator('[data-composer="primary"]').click();
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({
+    type: 'review',
+    action: 'addComment',
+    now: false,
+    body: 'Rename me, maybe\n```suggestion\n  line(2);\n```\n',
+    target: { path: 'docs/guide.md', side: 'new', line: 5, anchor: '  line(2);', commitId: tip.id },
+  });
+  // Now it's a pending comment under its line.
+  const pending = page.locator('.hs-zone .hs-thread[data-thread="draft:d1"]');
+  await expect(pending).toBeVisible();
+  await expect(pending.locator('.hs-tag.pending')).toHaveText('Pending');
+  await expect(pending.locator('.hs-code-label')).toHaveText('Suggested change');
+  await expect(page.locator('.hs-zone .hs-composer')).toHaveCount(0);
+  await expect(page.locator('.review-button .review-count')).toHaveText('1');
+  await expect(row(page, 'guide.md').locator('.fl-comments')).toHaveText('1');
+
+  // Edit it.
+  await pending.locator('[data-cmd="editDraft"]').click();
+  const editor = pending.locator('.hs-composer textarea');
+  await expect(editor).toHaveValue(/^Rename me/);
+  await editor.fill('Rename this');
+  await editor.press('ControlOrMeta+Enter');
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({ action: 'editDraft', id: 'd1', body: 'Rename this' });
+  await expect(pending).toContainText('Rename this');
+
+  // A second comment, on several lines: select them, then right-click.
+  await commentOn(page, 'modified', 'line(5);');
+  await page.locator('.hs-zone .hs-composer textarea').fill('And this one');
+  await page.locator('.hs-zone .hs-composer [data-composer="primary"]').click();
+  await expect(page.locator('.review-button .review-count')).toHaveText('2');
+
+  // The panel: reviewers, checks, the pending comments, and the verdict.
+  await page.locator('.pane-name').click();
+  await page.keyboard.press('Shift+R');
+  const panel = page.locator('.review-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.rp-title')).toHaveText('Review #42');
+  await expect(panel.locator('.rp-status')).toContainText('1 check failing');
+  await expect(panel.locator('.rp-status')).toContainText('build');
+  await expect(panel.locator('.rv-approved')).toContainText('grace');
+  await expect(panel.locator('.rv-requested')).toContainText('linus');
+  await panel.locator('[data-rp="description"]').click();
+  await expect(panel.locator('.rp-desc strong')).toHaveText('packages/core');
+  await expect(panel.locator('.rp-drafts')).toContainText('2 pending comments');
+  await expect(panel.locator('[data-rp="submit"]')).toHaveText('Submit review (2 comments)');
+  await panel.locator('input[value="requestChanges"]').check();
+  await expect(panel.locator('[data-rp="submit"]')).toHaveText('Request changes');
+  await panel.locator('.rp-body').fill('A couple of things.');
+  await panel.locator('[data-rp="submit"]').click();
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({ action: 'submitReview', event: 'requestChanges', body: 'A couple of things.' });
+  await expect(panel).toBeHidden();
+  await expect(page.locator('.toast')).toHaveText('Changes requested');
+  await expect(page.locator('.review-button .review-count')).toHaveCount(0);
+  await expect.poll(() => debug(page, (d) => d.zones())).toEqual(['github:100', 'github:101']);
+  expect(problems).toEqual([]);
+});
+
+test('conversations can be answered and resolved, and a failed comment keeps its text', async ({ page }) => {
+  const threads: ReviewThread[] = [
+    { id: 'github:1', path: 'docs/guide.md', side: 'new', line: 5, anchor: '  line(2);', canResolve: true, url: 'https://github.com/acme/demo/pull/42#discussion_r1', comments: [comment('Why `line(2)` here?')] },
+  ];
+  const problems = await open(page, { pr: PR, remote: REMOTE, threads, reviewError: 'github.com answered 422: Pull request review thread line must be part of the diff' });
+  await settled(page);
+  await row(page, 'guide.md').click();
+  const thread = page.locator('.hs-zone .hs-thread[data-thread="github:1"]');
+  await expect(thread).toBeVisible();
+
+  await thread.locator('[data-cmd="replyThread"]').click();
+  const box = thread.locator('.hs-composer textarea');
+  await expect(box).toBeFocused();
+  await page.keyboard.type('Because of the guide.');
+  await page.keyboard.press('ControlOrMeta+Enter');
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({ action: 'reply', threadId: 'github:1', body: 'Because of the guide.' });
+  await expect(thread).toContainText('1 reply');
+  await expect(thread.locator('.hs-composer')).toHaveCount(0);
+
+  await thread.locator('[data-cmd="resolveThread"]').click();
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({ action: 'resolve', threadId: 'github:1', resolved: true });
+  await expect(thread.locator('.hs-tag.resolved')).toBeVisible();
+  await expect(thread).toHaveClass(/collapsed/);
+
+  // A single comment the host can't post: the error shows, and the text stays.
+  await commentOn(page, 'modified', 'line(7);');
+  const composer = page.locator('.hs-zone .hs-composer');
+  await composer.locator('textarea').fill('Keep me');
+  await composer.locator('[data-composer="now"]').click();
+  await expect(composer.locator('.hs-composer-error')).toContainText('must be part of the diff');
+  await expect(composer.locator('textarea')).toHaveValue('Keep me');
+  await composer.locator('[data-composer="cancel"]').click();
+  await expect(page.locator('.hs-composer')).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
+test('comments need the pull request’s head on the new side, and its base for the old side', async ({ page }) => {
+  const problems = await open(page, { pr: PR, remote: REMOTE });
+  await settled(page);
+  await page.locator('.query').fill('package.json');
+  await row(page, 'package.json').click();
+  const commenting = () => debug(page, (d) => (d as unknown as { commenting(): unknown }).commenting());
+  await expect.poll(commenting).toEqual({ old: false, new: true });
+  // Not on the head: no comments.
+  await drag(page, 'new', 11);
+  await settled(page);
+  await expect.poll(commenting).toEqual({ old: false, new: false });
+  await expect(page.locator('.pane-tools .pr-changes')).not.toHaveClass(/\bon\b/);
+  // The button puts the handles on the pull request's changes: main's fork point to the head.
+  await page.locator('.pane-tools .pr-changes').click();
+  await expect.poll(() => debug(page, (d) => d.ordered())).toEqual([fx.upper.base.id, tip.id]);
+  await expect(page.locator('.pane-tools .pr-changes')).toHaveClass(/\bon\b/);
+  await expect.poll(commenting).toEqual({ old: true, new: true });
+  await commentOn(page, 'original', 'version = 0');
+  await expect(page.locator('.editor.original .hs-composer .hs-composer-where')).toHaveText('Comment on line 2 of the old side');
+  await page.locator('.hs-composer textarea').fill('Old');
+  await page.locator('.hs-composer [data-composer="primary"]').click();
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({ action: 'addComment', target: { path: 'package.json', side: 'old', line: 2, anchor: 'export const version = 0;' } });
+  await expect(page.locator('.hs-composer')).toHaveCount(0);
+  await expect(page.locator('.hs-zone .hs-thread.pending')).toHaveCount(1);
+  // Discarding the review takes two clicks.
+  await page.keyboard.press('Shift+R');
+  const discard = page.locator('.review-panel [data-rp="discard"]');
+  await discard.click();
+  await expect(discard).toHaveText('Discard 1 comment?');
+  await discard.click();
+  await expect.poll(async () => (await hostReviews(page)).at(-1)).toMatchObject({ action: 'discardDrafts' });
+  await expect(page.locator('.review-panel [data-rp="discard"]')).toHaveCount(0);
+  expect(problems).toEqual([]);
+});

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Write your review of a pull request (GitHub) or merge request (GitLab) in the Branch History Slider**:
+  - **Comment on lines**: show the pull request's changes (the button above the file's diff), hover a line and click **+** in the gutter, or select lines and click **+** or right-click → **Add Review Comment**. Comments on the old side work too.
+  - **Start a review** to keep comments pending (shown under their lines, editable, kept across reloads) and send them together, or **Add single comment** to post one now. **Suggest a change** puts the lines in a suggestion block.
+  - **Reply** to conversations and **Resolve** or **Unresolve** them.
+  - **Submit the review** from the new **Review** button (`Shift+R`) with **Comment**, **Approve** or **Request changes** (on GitLab: comment, approve, or revoke your approval), or discard it.
+  - The Review panel shows each reviewer's verdict, GitLab's approvals left, the checks (or pipeline) of the newest commit and the description; the pull request chip shows the checks and verdict too.
+  - Writing asks you to sign in to GitHub when you aren't. GitLab needs a token with the `api` scope (`read_api` still reads).
+
 ## 0.5.0
 
 - **Review a branch** in the Branch History Slider:

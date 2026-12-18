@@ -163,7 +163,7 @@ async function setGitLabToken(context: vscode.ExtensionContext): Promise<void> {
   }
   const token = await vscode.window.showInputBox({
     title: `GitLab access token for ${host}`,
-    prompt: 'A personal access token with the read_api scope, to find the merge requests of private projects. Leave empty to forget the stored one.',
+    prompt: 'A personal access token: the read_api scope finds the merge requests of private projects; the api scope also lets you comment, reply, resolve and approve. Leave empty to forget the stored one.',
     password: true,
     ignoreFocusOut: true,
   });

@@ -2043,3 +2043,458 @@ button.link:hover {
   max-width: none;
   padding: 2px 8px 4px;
 }
+
+/* ---------- writing reviews ---------- */
+
+/* VS Code's button colours, for the composer and the review panel. */
+.hs-composer button:not(.link),
+.review-panel button:not(.link):not(.rp-icon):not(.rp-close):not(.rp-desc-head) {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 2px;
+  background: var(--vscode-button-secondaryBackground, rgba(128, 128, 128, 0.2));
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hs-composer button:not(.link):hover:not(:disabled),
+.review-panel button:not(.link):not(.rp-icon):not(.rp-close):not(.rp-desc-head):hover:not(:disabled) {
+  background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.3));
+}
+
+.hs-composer button.primary,
+.review-panel button.primary {
+  background: var(--vscode-button-background) !important;
+  color: var(--vscode-button-foreground) !important;
+}
+
+.hs-composer button.primary:hover:not(:disabled),
+.review-panel button.primary:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground) !important;
+}
+
+.review-panel button.danger {
+  background: var(--vscode-inputValidation-errorBackground, rgba(190, 17, 0, 0.6)) !important;
+  color: var(--vscode-foreground) !important;
+}
+
+.hs-composer button:disabled,
+.review-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.hs-composer textarea,
+.review-panel textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 60px;
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-input-border, var(--hs-border));
+  border-radius: 2px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  font-family: var(--vscode-font-family, system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.hs-composer textarea:focus,
+.review-panel textarea:focus {
+  outline: 1px solid var(--hs-accent);
+  outline-offset: -1px;
+}
+
+.hs-composer textarea::placeholder,
+.review-panel textarea::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--hs-muted));
+}
+
+/* The box a comment is written in: between the lines, or under a conversation. */
+.hs-composer {
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--hs-border);
+  border-left: 3px solid var(--hs-accent);
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  font-family: var(--vscode-font-family, system-ui, sans-serif);
+  font-size: 12px;
+  white-space: normal;
+  cursor: default;
+}
+
+.hs-thread .hs-composer {
+  margin: 4px 8px 6px 22px;
+  border-left-width: 1px;
+}
+
+.hs-composer-where {
+  margin-bottom: 4px;
+  color: var(--hs-muted);
+}
+
+.hs-thread .hs-composer-where {
+  display: none;
+}
+
+.hs-composer-error {
+  margin-top: 4px;
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.hs-composer-error .hsi,
+.rp-error .hsi {
+  vertical-align: -2px;
+}
+
+.hs-composer-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.hs-composer-suggest {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.hs-composer-hint {
+  margin-right: auto;
+  font-size: 11px;
+}
+
+.hs-composer-suggest:not([hidden]) + .hs-composer-hint {
+  margin-left: 6px;
+}
+
+.hs-composer.busy textarea {
+  opacity: 0.7;
+}
+
+/* Reply, resolve, edit: under a conversation's comments. */
+.hs-thread-actions {
+  display: flex;
+  gap: 12px;
+  padding: 2px 8px 5px 22px;
+  border-top: 1px solid color-mix(in srgb, var(--hs-border) 60%, transparent);
+}
+
+.hs-thread-actions button.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.hs-thread-actions .hsi {
+  font-size: 13px;
+}
+
+.hs-thread.replying .hs-thread-actions,
+.hs-thread.editing .hs-thread-actions,
+.hs-thread.editing .hs-comment {
+  display: none;
+}
+
+.hs-thread.pending {
+  border-left-color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.hs-tag.pending {
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 22%, transparent);
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.hs-range {
+  font-size: 11px;
+}
+
+/* The + in the gutter of the line under the mouse. */
+.monaco-editor .hs-comment-glyph {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  margin-left: 2px;
+  border-radius: 3px;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff) !important;
+  font-size: 12px !important;
+  cursor: pointer;
+}
+
+.pane-tools .pr-changes.on {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+/* ---------- the review button and panel ---------- */
+
+.pr-chip .pr-verdict,
+.pr-chip .pr-checks {
+  margin-left: 2px;
+  font-size: 12px;
+}
+
+.pr-verdict.approved,
+.checks-success,
+.rv-approved > .hsi {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.pr-verdict.changes,
+.checks-failure,
+.rv-changesRequested > .hsi {
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.checks-pending {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.checks-skipped {
+  color: var(--hs-muted);
+}
+
+.review-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 22px;
+  margin-left: 6px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 2px;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.review-button:hover,
+.review-button.on {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.review-button[hidden] {
+  display: none;
+}
+
+.review-count {
+  min-width: 8px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--vscode-badge-background, rgba(255, 255, 255, 0.25));
+  color: var(--vscode-badge-foreground, inherit);
+  font-size: 11px;
+  line-height: 15px;
+  text-align: center;
+}
+
+.review-panel {
+  position: absolute;
+  top: 34px;
+  right: 8px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  width: min(400px, calc(100% - 16px));
+  max-height: calc(100% - 48px);
+  border: 1px solid var(--vscode-widget-border, var(--hs-border));
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  box-shadow: 0 4px 16px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+  font-size: 12px;
+}
+
+.rp-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 6px 10px;
+  border-bottom: 1px solid var(--hs-border);
+}
+
+.rp-head .rp-close,
+.rp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-icon-foreground, var(--vscode-foreground));
+  cursor: pointer;
+}
+
+.rp-head .rp-close:hover,
+.rp-icon:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.rp-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 8px 10px;
+  overflow: auto;
+}
+
+.rp-status {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rp-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+}
+
+.rp-row button.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  text-align: left;
+}
+
+.rp-row.rp-sub {
+  padding-left: 18px;
+}
+
+.rp-desc-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-foreground);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rp-desc {
+  max-height: 200px;
+  overflow: auto;
+  padding: 4px 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--hs-muted) 10%, transparent);
+  line-height: 1.45;
+}
+
+.rp-label {
+  color: var(--hs-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.rp-draft-list {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rp-draft-list li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rp-draft {
+  display: flex !important;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 0 !important;
+  color: var(--vscode-foreground) !important;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.rp-draft .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rp-draft-where {
+  flex: none;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.rp-draft-list .rp-icon {
+  margin-left: 0;
+}
+
+.rp-events {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rp-event {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.rp-event input {
+  margin: 2px 0 0;
+}
+
+.rp-event > span {
+  display: flex;
+  flex-direction: column;
+}
+
+.rp-event.disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rp-error {
+  color: var(--vscode-errorForeground, #f48771);
+}
+
+.rp-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--hs-border);
+}
+
+.rp-extra {
+  display: flex;
+  gap: 6px;
+  margin-right: auto;
+}
+
+.review-panel.busy .rp-scroll {
+  opacity: 0.8;
+}

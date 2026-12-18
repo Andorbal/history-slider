@@ -1,5 +1,5 @@
 /** A pull request's review comments in the branch view's diff: where each goes, and how it looks. */
-import type { ReviewThread } from '../src/shared/branchProtocol';
+import type { DraftComment, ReviewThread } from '../src/shared/branchProtocol';
 import { escapeHtml, relativeTime } from './format';
 
 export interface PlacedThread {
@@ -115,6 +115,44 @@ export interface ThreadLook {
   moved?: boolean;
   /** Shown in the list of comments elsewhere: say where it was. */
   where?: string;
+  /** Offer to reply, resolve, or edit and delete a pending comment. */
+  actions?: boolean;
+}
+
+/** A comment of the review being written, shown like a conversation of its own. */
+export function draftThread(d: DraftComment, author: string): ReviewThread {
+  return {
+    id: `draft:${d.id}`,
+    path: d.side === 'old' ? (d.oldPath ?? d.path) : d.path,
+    side: d.side,
+    line: d.line,
+    originalLine: d.line,
+    startLine: d.startLine,
+    anchor: d.anchor,
+    pending: true,
+    url: '',
+    comments: [{ author, body: d.body, createdAt: d.createdAt }],
+  };
+}
+
+/** The id of the pending comment a thread stands for (see draftThread). */
+export function draftId(threadId: string): string | undefined {
+  return threadId.startsWith('draft:') ? threadId.slice('draft:'.length) : undefined;
+}
+
+function actionsHtml(t: ReviewThread): string {
+  const buttons = t.pending
+    ? [
+        '<button class="link" data-cmd="editDraft"><span class="hsi hsi-edit"></span>Edit</button>',
+        '<button class="link" data-cmd="deleteDraft"><span class="hsi hsi-trash"></span>Delete</button>',
+      ]
+    : [
+        '<button class="link" data-cmd="replyThread"><span class="hsi hsi-reply"></span>Reply</button>',
+        t.canResolve
+          ? `<button class="link" data-cmd="resolveThread" data-resolved="${t.resolved ? 'false' : 'true'}"><span class="hsi ${t.resolved ? 'hsi-issue-reopened' : 'hsi-pass'}"></span>${t.resolved ? 'Unresolve' : 'Resolve'}</button>`
+          : '',
+      ];
+  return `<div class="hs-thread-actions">${buttons.join('')}</div><div class="hs-reply-slot"></div>`;
 }
 
 /** A thread as HTML. Its head toggles it (data-cmd toggleThread) and links open on the provider (data-cmd openUrl). */
@@ -123,6 +161,7 @@ export function threadHtml(t: ReviewThread, look: ThreadLook): string {
   const replies = t.comments.length - 1;
   const when = first ? relativeTime(Date.parse(first.createdAt)) : '';
   const tags = [
+    t.pending ? '<span class="hs-tag pending" title="Part of your review: sent when you submit it">Pending</span>' : '',
     t.resolved ? '<span class="hs-tag resolved">Resolved</span>' : '',
     t.outdated ? '<span class="hs-tag">Outdated</span>' : '',
     look.moved && !t.outdated ? '<span class="hs-tag" title="The file changed since: this is the line with the same text">Moved</span>' : '',
@@ -137,15 +176,19 @@ export function threadHtml(t: ReviewThread, look: ThreadLook): string {
       </div>`,
     )
     .join('');
-  return `<div class="hs-thread${look.collapsed ? ' collapsed' : ''}${t.resolved ? ' resolved' : ''}" data-thread="${escapeHtml(t.id)}">
+  const range = t.startLine !== undefined && t.line !== undefined && t.startLine < t.line ? `<span class="muted hs-range">lines ${t.startLine.toLocaleString()}–${t.line.toLocaleString()}</span>` : '';
+  const open = t.url
+    ? `<button class="link hs-open" data-cmd="openUrl" data-url="${escapeHtml(t.url)}" title="Open this conversation on ${escapeHtml(look.provider)}"><span class="hsi hsi-link-external"></span></button>`
+    : '';
+  return `<div class="hs-thread${look.collapsed ? ' collapsed' : ''}${t.resolved ? ' resolved' : ''}${t.pending ? ' pending' : ''}" data-thread="${escapeHtml(t.id)}">
     <div class="hs-thread-head" data-cmd="toggleThread" title="${look.collapsed ? 'Show' : 'Hide'} this conversation">
       <span class="hsi ${look.collapsed ? 'hsi-chevron-right' : 'hsi-chevron-down'}"></span>
       <span class="hsi hsi-comment-discussion"></span>
       <strong>${escapeHtml(first?.author ?? '')}</strong>
       <span class="muted">${escapeHtml(when)}${replies ? ` · ${replies === 1 ? '1 reply' : `${replies.toLocaleString()} replies`}` : ''}</span>
-      ${tags}${where}
-      <button class="link hs-open" data-cmd="openUrl" data-url="${escapeHtml(t.url)}" title="Open this conversation on ${escapeHtml(look.provider)}"><span class="hsi hsi-link-external"></span></button>
+      ${range}${tags}${where}
+      ${open}
     </div>
-    <div class="hs-thread-body">${comments}</div>
+    <div class="hs-thread-body">${comments}${look.actions ? actionsHtml(t) : ''}</div>
   </div>`;
 }
